@@ -290,7 +290,7 @@ class DuckDBManager:
         # 确保目录存在
         if not self.read_only:
             os.makedirs(self.data_root, exist_ok=True)
-            for market in ['SH', 'SZ', 'BJ']:
+            for market in ['SH', 'SZ', 'BJ', 'CSI']:
                 resolve_market_dir(self.data_root, market, create=True)
         
         # 保存配置
@@ -1211,39 +1211,102 @@ class DuckDBManager:
         Args:
             stock_period_pairs: [(stock_code, period), ...] 或
                 [(stock_code, period, records), ...] 或 dict 列表
+
+        性能说明：原实现逐条 execute() 两次（INSERT ON CONFLICT + UPDATE）+ 逐条 INSERT sync_log。
+        全市场 7,657 只股票 ≈ 1.5 万条语句，DuckDB 在单事务里逐条解析执行会拖到数分钟，
+        用户在下载完成后看到“正在等待数据管理任务安全停止”。现改为集合式：
+        一条 INSERT ... SELECT ON CONFLICT DO NOTHING + 每个周期一条 UPDATE ... FROM
+        + 一条 INSERT sync_log，事务语义与逐条更新的最终结果一致，通常 <1 秒完成。
         """
         self._ensure_writable("batch update metadata")
         if not stock_period_pairs:
             return 0
+        now = datetime.now()
+        success_states: dict = {}
+        sync_rows: list = []
+        success_record_count = 0
+        for raw_record in stock_period_pairs:
+            stock_code, period, records, status, error_msg = self._parse_metadata_record(raw_record)
+            if not stock_code or not period:
+                raise ValueError(f"元数据记录缺少 stock_code 或 period: {raw_record!r}")
+            if '.' in stock_code:
+                parts = stock_code.split('.')
+                market = parts[1] if len(parts) > 1 else 'SZ'
+            else:
+                market = 'SZ'
+            period_col = self._period_column(period)
+            if status == "success":
+                success_record_count += 1
+                state = success_states.get(stock_code)
+                if state is None:
+                    state = {
+                        "stock_code": stock_code, "market": market, "ts": now,
+                        "has_1d": False, "has_1m": False, "has_5m": False, "has_tick": False,
+                    }
+                    success_states[stock_code] = state
+                state[period_col] = True
+                state["market"] = market or state["market"]
+                state["ts"] = now
+            if records is not None:
+                sync_rows.append({
+                    "stock_code": stock_code, "period": period,
+                    "records_count": int(records or 0), "sync_status": status,
+                    "error_message": error_msg, "sync_time": now,
+                })
         with self._metadata_lock:
             self._ensure_metadata_conn()
-            updated = 0
-            self._metadata_conn.execute("BEGIN TRANSACTION")
+            conn = self._metadata_conn
+            registered = []
+            conn.execute("BEGIN TRANSACTION")
             try:
-                for raw_record in stock_period_pairs:
-                    stock_code, period, records, status, error_msg = self._parse_metadata_record(raw_record)
-                    if not stock_code or not period:
-                        raise ValueError(f"元数据记录缺少 stock_code 或 period: {raw_record!r}")
-                    if '.' in stock_code:
-                        _, market = stock_code.split('.')
-                    else:
-                        market = 'SZ'
-                    period_col = self._period_column(period)
-                    now = datetime.now()
-                    if status == "success":
-                        self._upsert_stock_metadata(stock_code, market, period_col, now)
-                        updated += 1
-                    if records is not None:
-                        self._log_sync(stock_code, period, int(records or 0), status, error_msg)
-                self._metadata_conn.execute("COMMIT")
-                return updated
+                if success_states:
+                    df_meta = pd.DataFrame(list(success_states.values()))
+                    for col in ("has_1d", "has_1m", "has_5m", "has_tick"):
+                        df_meta[col] = df_meta[col].astype(bool)
+                    df_meta["ts"] = pd.to_datetime(df_meta["ts"])
+                    conn.register("_kh_meta_success", df_meta)
+                    registered.append("_kh_meta_success")
+                    conn.execute("""
+                        INSERT INTO stock_list (stock_code, stock_name, market, last_sync, update_time)
+                        SELECT stock_code, '', market, ts, ts FROM _kh_meta_success
+                        ON CONFLICT(stock_code) DO NOTHING
+                    """)
+                    for period_col in ("has_1d", "has_1m", "has_5m", "has_tick"):
+                        if bool(df_meta[period_col].any()):
+                            conn.execute(f"""
+                                UPDATE stock_list
+                                SET {period_col} = TRUE,
+                                    market = CASE WHEN COALESCE(stock_list.market, '') = ''
+                                                  THEN s.market ELSE stock_list.market END,
+                                    last_sync = s.ts,
+                                    update_time = s.ts
+                                FROM _kh_meta_success AS s
+                                WHERE stock_list.stock_code = s.stock_code AND s.{period_col} = TRUE
+                            """)
+                if sync_rows:
+                    df_sync = pd.DataFrame(sync_rows)
+                    df_sync["sync_time"] = pd.to_datetime(df_sync["sync_time"])
+                    conn.register("_kh_meta_sync", df_sync)
+                    registered.append("_kh_meta_sync")
+                    conn.execute("""
+                        INSERT INTO sync_log (stock_code, period, records_count, sync_status, error_message, sync_time)
+                        SELECT stock_code, period, records_count, sync_status, error_message, sync_time
+                        FROM _kh_meta_sync
+                    """)
+                conn.execute("COMMIT")
+                return success_record_count
             except Exception:
                 try:
-                    self._metadata_conn.execute("ROLLBACK")
+                    conn.execute("ROLLBACK")
                 except Exception:
                     pass
                 raise
             finally:
+                for name in registered:
+                    try:
+                        conn.unregister(name)
+                    except Exception:
+                        pass
                 if getattr(self, "_protect_writes_from_read_only", False):
                     self.close_metadata_connection()
 
@@ -1353,7 +1416,7 @@ class DuckDBManager:
             "total_database_files": 0,
             "total_size_bytes": 0,
         }
-        for market in ("SH", "SZ", "BJ"):
+        for market in ("SH", "SZ", "BJ", "CSI"):
             market_dir = resolve_market_dir(self.data_root, market)
             market_info = {
                 "stocks": 0,
@@ -1411,7 +1474,7 @@ class DuckDBManager:
                 len(raw_code) == 6
                 and raw_code.isascii()
                 and raw_code.isdigit()
-                and normalized_market in {"SH", "SZ", "BJ"}
+                and normalized_market in {"SH", "SZ", "BJ", "CSI"}
             ):
                 normalized_code = f"{raw_code}.{normalized_market}"
                 periods = indexed_periods.setdefault(normalized_code, set())

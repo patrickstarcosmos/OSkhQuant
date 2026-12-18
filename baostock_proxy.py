@@ -214,10 +214,18 @@ def enable_baostock_proxy() -> bool:
     except Exception:
         return False
 
-    def _patched_connect(self):
+    def _target_host(api_key):
+        key = str(api_key or "").strip()
+        if key.startswith("bs-"):
+            return getattr(cons, "BAOSTOCK_VIP_SERVER_IP", cons.BAOSTOCK_SERVER_IP)
+        return cons.BAOSTOCK_SERVER_IP
+
+    def _patched_connect(self, api_key=None):
         my_socket = None
         try:
-            my_socket = _create_socket(cons.BAOSTOCK_SERVER_IP, cons.BAOSTOCK_SERVER_PORT)
+            if api_key is None:
+                api_key = getattr(context, "apiKey", "0")
+            my_socket = _create_socket(_target_host(api_key), cons.BAOSTOCK_SERVER_PORT)
             my_socket.settimeout(BAOSTOCK_READ_TIMEOUT)
         except Exception:
             print("服务器连接失败，请稍后再试。")
@@ -225,7 +233,8 @@ def enable_baostock_proxy() -> bool:
 
     def _patched_get_default_socket():
         try:
-            sock = _create_socket(cons.BAOSTOCK_SERVER_IP, cons.BAOSTOCK_SERVER_PORT)
+            api_key = getattr(context, "apiKey", "0")
+            sock = _create_socket(_target_host(api_key), cons.BAOSTOCK_SERVER_PORT)
             sock.settimeout(BAOSTOCK_READ_TIMEOUT)
             return sock
         except Exception:

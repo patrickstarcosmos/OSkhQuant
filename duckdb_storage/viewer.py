@@ -1172,7 +1172,7 @@ class DuckDBViewer(QMainWindow):
         filter_layout = QHBoxLayout()
         filter_layout.addWidget(QLabel("市场:"))
         self.market_combo = QComboBox()
-        self.market_combo.addItems(["全部", "SH", "SZ", "BJ"])
+        self.market_combo.addItems(["全部", "SH", "SZ", "BJ", "CSI"])
         self.market_combo.currentTextChanged.connect(self.refresh_stock_list)
         filter_layout.addWidget(self.market_combo)
 
@@ -1700,7 +1700,7 @@ class DuckDBViewer(QMainWindow):
             pass
 
         # 按市场分组
-        market_groups = {'SH': [], 'SZ': [], 'BJ': []}
+        market_groups = {'SH': [], 'SZ': [], 'BJ': [], 'CSI': []}
         for stock in stocks:
             if '.' in stock:
                 _, m = stock.split('.')
@@ -2815,16 +2815,24 @@ def _baostock_unsupported_code(stock_code: str) -> bool:
 
 
 class BaoStockRequestTracker:
-    def __init__(self, data_root: str, daily_limit: int = 30000, display_limit: int = 30000):
+    """BaoStock v0.9.4+ API Key 套餐用量统计。
+
+    新版 API Key 无并发限制、无每日 5 万次上限，套餐总请求额度按 1,500,000 次计；
+    这里只做累计计数/展示与套餐上限保护，不再按天重置或拦截 3 万次。
+    """
+
+    def __init__(self, data_root: str, daily_limit: int | None = None, display_limit: int = 1500000,
+                 total_limit: int = 1500000):
         self.data_root = data_root
-        self.daily_limit = daily_limit
-        self.display_limit = display_limit
+        self.daily_limit = daily_limit  # None = 不设每日上限
+        self.total_limit = int(total_limit or display_limit or 1500000)
+        self.display_limit = self.total_limit
         self.file_path = os.path.join(self.data_root, "baostock_request_usage.json")
         self._lock = Lock()
         self._date = QDate.currentDate().toString("yyyyMMdd")
         self._count = 0
         self._last_saved_count = 0
-        self.limit_message = f"已达到BaoStock当日请求上限{self.daily_limit}次，已停止下载"
+        self.limit_message = f"已达到BaoStock套餐请求上限{self.total_limit}次，已停止下载"
         self._load()
 
     def _load(self):
@@ -2835,15 +2843,16 @@ class BaoStockRequestTracker:
                 data = json.load(f)
             date_value = str(data.get("date", ""))
             count_value = int(data.get("count", 0))
-            if date_value == self._date:
-                self._count = max(0, count_value)
-                self._last_saved_count = self._count
+            # API Key 套餐额度是累计的，不随日期清零；旧文件无 total_count 时用 count 迁移。
+            total_value = int(data.get("total_count", count_value if date_value else 0))
+            self._count = max(0, total_value)
+            self._last_saved_count = self._count
         except Exception:
             pass
 
     def _save(self):
         try:
-            data = {"date": self._date, "count": self._count}
+            data = {"date": self._date, "count": self._count, "total_count": self._count}
             with open(self.file_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             self._last_saved_count = self._count
@@ -2854,8 +2863,7 @@ class BaoStockRequestTracker:
         current = QDate.currentDate().toString("yyyyMMdd")
         if current != self._date:
             self._date = current
-            self._count = 0
-            self._last_saved_count = 0
+            # 保留累计请求数（套餐额度不是日额度）
             self._save()
 
     def get_count(self) -> int:
@@ -2866,15 +2874,15 @@ class BaoStockRequestTracker:
     def is_limit_reached(self) -> bool:
         with self._lock:
             self._reset_if_new_day()
-            return self._count >= self.daily_limit
+            return self._count >= self.total_limit
 
     def consume(self, n: int = 1) -> bool:
         with self._lock:
             self._reset_if_new_day()
-            if self._count + n > self.daily_limit:
+            if self._count + n > self.total_limit:
                 return False
             self._count += n
-            if self._count - self._last_saved_count >= 20 or self._count == self.daily_limit:
+            if self._count - self._last_saved_count >= 20 or self._count == self.total_limit:
                 self._save()
             return True
 
@@ -2915,7 +2923,7 @@ class BaoStockImportThread(QThread):
         stocks: List[str],
         periods_config: Dict[str, dict],
         request_tracker=None,
-        num_workers: int = 1,
+        num_workers: int = 8,
         timeout_per_task: float = 120.0,
         force_overwrite: bool = False,
         include_front_adjusted: bool = True,
@@ -3080,10 +3088,12 @@ class BaoStockImportThread(QThread):
         import math
 
         numeric_columns = frame[columns].apply(pd.to_numeric, errors="coerce")
+        import numpy as np
         invalid_columns = [
             column for column in columns
-            if numeric_columns[column].isna().any()
-            or not numeric_columns[column].map(math.isfinite).all()
+            if not np.isfinite(
+                numeric_columns[column].to_numpy(dtype=float, na_value=np.nan)
+            ).all()
         ]
         if invalid_columns:
             raise RuntimeError(
@@ -3176,12 +3186,11 @@ class BaoStockImportThread(QThread):
         import pandas as pd
         from datetime import datetime, timedelta
 
-        # 在界面进程里直接连 BaoStock：官方 socket 没有超时、断线时收包循环
-        # 不会结束，会让「补基准」一直卡住。换成带超时的连接。
+        # v0.9.4+ API Key 认证 + 带超时的连接/代理补丁
         try:
-            from baostock_proxy import enable_baostock_proxy
-            enable_baostock_proxy()
-        except ImportError:
+            from baostock_auth import configure_baostock
+            configure_baostock(bs)
+        except Exception:
             pass
 
         benchmark_code = '000300.SH'
@@ -3246,7 +3255,12 @@ class BaoStockImportThread(QThread):
                     self.request_count.emit(self.request_tracker.get_count())
                 start_dash = self._to_baostock_date(range_start)
                 end_dash = self._to_baostock_date(range_end)
-                rs = bs.query_history_k_data_plus(
+                try:
+                    from baostock_auth import query_history_k_data_plus_bulk
+                except ImportError:
+                    from ..baostock_auth import query_history_k_data_plus_bulk
+                rs = query_history_k_data_plus_bulk(
+                    bs,
                     "sh.000300",
                     "date,code,open,high,low,close,preclose,volume,amount,pctChg",
                     start_date=start_dash,
@@ -3398,6 +3412,8 @@ class BaoStockImportThread(QThread):
             # 下载前先扫描本地覆盖；默认只提交缺失/部分交易日区间。
             tasks = []
             planned_stock_periods = {}
+            scan_total = max(1, len(self.stocks) * max(1, len(self.periods_config)))
+            scan_index = 0
             for period, config in self.periods_config.items():
                 if not self._is_running:
                     break
@@ -3428,7 +3444,17 @@ class BaoStockImportThread(QThread):
                         range_specs = [(start_date, end_date, True)]
                         plan_expected_dates = force_expected
                     else:
-                        self.status.emit(f"扫描 {stock_code} {period} 增量缺口...")
+                        scan_index += 1
+                        # 逐只发送 5267 条日志会占用 GUI 线程；每 100 只汇报一次进度。
+                        if (
+                            scan_index == 1
+                            or scan_index % 100 == 0
+                            or scan_index >= scan_total
+                        ):
+                            self.status.emit(
+                                f"扫描 {stock_code} {period} 增量缺口"
+                                f"（{scan_index}/{scan_total}）..."
+                            )
                         try:
                             # raw、用户选中的前/后复权分别规划。前复权缺口只需
                             # 全历史复权任务，不能为了补派生列重复写 raw。
@@ -3591,41 +3617,55 @@ class BaoStockImportThread(QThread):
                     else:
                         needs_basis_refresh = False
                     if needs_basis_refresh:
-                        # 前复权以最新复权因子为基准。增量新增日期时，如果只
-                        # 写新行，旧行会保留上一次基准并形成混合口径。因此在
-                        # 已有历史数据的情况下，用一次请求刷新库内完整区间。
-                        if refresh_expanded:
-                            self.status.emit(
-                                f"{stock_code} {period} 前复权刷新范围已扩展到本地全部历史 "
-                                f"{refresh_start} ~ {refresh_end}"
-                            )
-                        # 新缺口先只保存 raw + 后复权。前复权必须等全历史结果
-                        # 通过覆盖校验后再一次性更新；全量请求失败时新行保持
-                        # NULL，而不是与旧历史混用两套基准。
-                        for pending_task in tasks[first_task_index:]:
-                            if (
-                                pending_task.get("task_kind") == "kline"
-                                and pending_task.get("raw_change_expected", True)
-                            ):
-                                pending_task["do_front"] = False
-                                pending_task["request_cost"] = (
-                                    1 + int(bool(pending_task.get("do_back", False)))
+                        # 前复权基准可能随新除权事件变化；改为本地按官方复权因子计算：
+                        # 新 raw 任务直接计算新增行的前/后复权（见 do_front/do_back），
+                        # 调整任务仅在检测到新除权事件或旧复权列缺失时重算历史，否则跳过。
+                        old_front_missing = False
+                        if front_plan is not None and not self.force_overwrite:
+                            raw_range_dates = set()
+                            for _rstart, _rend, _ in range_specs:
+                                _rs, _re = normalize_date8(_rstart), normalize_date8(_rend)
+                                raw_range_dates.update(
+                                    d for d in plan_expected_dates if _rs <= d <= _re
                                 )
-                        tasks.append({
-                            "stock_code": stock_code,
-                            "bs_code": self._to_baostock_code(stock_code),
-                            "period": period,
-                            "start_date": self._to_baostock_date(refresh_start),
-                            "end_date": self._to_baostock_date(refresh_end),
-                            "task_kind": "adjustment",
-                            "adjustflag": "2",
-                            "suffix": "front",
-                            "columns": [
-                                "open_front", "high_front",
-                                "low_front", "close_front",
-                            ],
-                            "request_cost": 1,
-                        })
+                            front_bad = set(front_plan.missing_dates) | set(front_plan.partial_dates)
+                            old_front_missing = bool(front_bad - raw_range_dates)
+                        single_normal_incremental = bool(
+                            len(range_specs) == 1
+                            and not self.force_overwrite
+                            and not range_specs[0][2]
+                        )
+                        if single_normal_incremental and not old_front_missing:
+                            # raw worker 已本地计算新行复权；若有新除权事件它会在
+                            # 同一任务内本地重算全历史，因此不再追加第二份复权任务。
+                            pass
+                        else:
+                            factor_check_from = None
+                            try:
+                                if range_specs:
+                                    factor_check_from = min(
+                                        normalize_date8(item[0]) for item in range_specs
+                                    )
+                            except Exception:
+                                factor_check_from = None
+                            tasks.append({
+                                "stock_code": stock_code,
+                                "bs_code": self._to_baostock_code(stock_code),
+                                "period": period,
+                                "start_date": self._to_baostock_date(refresh_start),
+                                "end_date": self._to_baostock_date(refresh_end),
+                                "task_kind": "adjustment",
+                                "adjustflag": "2",
+                                "suffix": "front",
+                                "columns": [
+                                    "open_front", "high_front",
+                                    "low_front", "close_front",
+                                ],
+                                "local_compute": True,
+                                "data_root": getattr(self.manager, "data_root", None),
+                                "factor_check_from": factor_check_from,
+                                "request_cost": 1,
+                            })
                     if not range_specs and not needs_basis_refresh:
                         planned_stock_periods.pop(key, None)
                         results['up_to_date'] += 1
@@ -3694,6 +3734,13 @@ class BaoStockImportThread(QThread):
             next_submit = 0
             in_flight = 0
             id_to_task = {}
+            from collections import Counter
+            kline_counts = Counter(
+                (item.get("stock_code"), item.get("period"))
+                for item in tasks
+                if item.get("task_kind", "kline") == "kline"
+            )
+            direct_data_root = getattr(self.manager, "data_root", None)
 
             def _consume_requests_for_task(task: dict) -> bool:
                 request_cost = int(task.get("request_cost", 3) or 3)
@@ -3717,18 +3764,30 @@ class BaoStockImportThread(QThread):
                         task["end_date"],
                         adjustflag=task.get("adjustflag", "2"),
                         suffix=task.get("suffix", "front"),
+                        local_compute=bool(task.get("local_compute", False)),
+                        data_root=task.get("data_root"),
+                        factor_check_from=task.get("factor_check_from"),
                     )
                 task_options = {}
                 if task.get("do_front") is False:
                     task_options["do_front"] = False
                 if task.get("do_back") is False:
                     task_options["do_back"] = False
+                direct = bool(
+                    task.get("task_kind", "kline") == "kline"
+                    and not task.get("overwrite_range", False)
+                    and direct_data_root
+                    and kline_counts.get((task.get("stock_code"), task.get("period")), 0) == 1
+                )
                 return importer.add_task(
                     task["stock_code"],
                     task["bs_code"],
                     task["period"],
                     task["start_date"],
                     task["end_date"],
+                    direct_write=direct,
+                    data_root=direct_data_root if direct else None,
+                    raw_change_expected=bool(task.get("raw_change_expected", True)),
                     **task_options,
                 )
 
@@ -3790,7 +3849,31 @@ class BaoStockImportThread(QThread):
                 period = (orig or {}).get("period") or result.get("period", "")
 
                 try:
-                    if result.get("success"):
+                    if result.get("success") and result.get("adjustment_noop"):
+                        # 本地复权校验确认没有新的除权事件、旧复权列完整且新行
+                        # 已由 raw 任务本地计算，无需重写整段历史。
+                        pass
+                    elif result.get("success") and result.get("written_by_worker"):
+                        direct_records = int(result.get("records") or 0)
+                        direct_errors = list(result.get("adjustment_errors") or [])
+                        if direct_records > 0:
+                            imported_records.append((stock_code, period, direct_records))
+                            results["success"] += 1
+                            results["total_records"] += direct_records
+                            self.status.emit(
+                                f"✓ {stock_code} {period} 增量处理 {direct_records} 条数据"
+                            )
+                        else:
+                            results["empty"] += 1
+                            self.status.emit(f"○ {stock_code} {period} 无新数据")
+                        if direct_errors:
+                            results["adjustment_failed"] += 1
+                            self.status.emit(
+                                f"警告：{stock_code} {period} raw 已保存，"
+                                "对应旧复权已失效，但复权未完整："
+                                + "；".join(direct_errors)
+                            )
+                    elif result.get("success"):
                         df_dict = result.get("df_dict")
                         if df_dict:
                             df = dict_to_dataframe(df_dict)
@@ -3819,14 +3902,17 @@ class BaoStockImportThread(QThread):
                                     requested_suffixes.append("front")
                                 if bool((orig or {}).get("do_back", True)):
                                     requested_suffixes.append("back")
-                                df, defensive_errors = sanitize_requested_adjustments(
-                                    df,
-                                    requested_suffixes,
-                                )
-                                adjustment_errors.extend(
-                                    message for message in defensive_errors
-                                    if message not in adjustment_errors
-                                )
+                                # 子进程 _merge_adjusted 已按同一校验函数验证过时间轴/数值；
+                                # 避免主进程再次对 8 万行复权数据做重复 pandas 校验与合并。
+                                if not bool(result.get("adjustments_prevalidated", False)):
+                                    df, defensive_errors = sanitize_requested_adjustments(
+                                        df,
+                                        requested_suffixes,
+                                    )
+                                    adjustment_errors.extend(
+                                        message for message in defensive_errors
+                                        if message not in adjustment_errors
+                                    )
                             if task_kind == "adjustment":
                                 columns = list((orig or {}).get("columns") or [])
                                 expected_updates = self._validate_adjustment_refresh_frame(
@@ -4126,9 +4212,10 @@ class BaoStockIndicatorImportThread(QThread):
         end_date: str,
         indicators: List[str],
         request_tracker=None,
-        num_workers: int = 1,
+        num_workers: int = 8,
         timeout_per_task: float = 60.0,
         force_refresh: bool = False,
+        scan_workers: int = 0,
     ):
         super().__init__()
         self.manager = manager
@@ -4142,6 +4229,11 @@ class BaoStockIndicatorImportThread(QThread):
         self.num_workers = max(1, int(num_workers))
         self.timeout_per_task = max(5.0, float(timeout_per_task))
         self.force_refresh = bool(force_refresh)
+        self.scan_workers = (
+            max(1, int(scan_workers))
+            if scan_workers
+            else min(32, max(4, os.cpu_count() or 8))
+        )
         self._mp_importer = None
 
     def stop(self):
@@ -4169,9 +4261,6 @@ class BaoStockIndicatorImportThread(QThread):
     def _indicator_download_ranges(self, stock_code: str):
         """只返回本地已有日线中尚无指标导入证据的日期区间。"""
 
-        from datetime import time as datetime_time
-        from .incremental import group_missing_trade_dates, normalize_date8
-
         coverage = self.manager.get_existing_date_completeness(
             stock_code,
             '1d',
@@ -4180,6 +4269,77 @@ class BaoStockIndicatorImportThread(QThread):
             start_date=self.start_date,
             end_date=self.end_date,
         )
+        return self._indicator_ranges_from_coverage(stock_code, coverage)
+
+    def _indicator_coverage_readonly(self, stock_code: str):
+        """每个扫描线程独立只读连接（threads=1），避免共享写连接与线程过载。"""
+        from .config import resolve_stock_db_path
+        from .stock_db import StockDB
+
+        code = stock_code.strip().upper()
+        if '.' not in code:
+            code = f"{code}.SH" if code.startswith(('6', '5')) else f"{code}.SZ"
+        db_path = resolve_stock_db_path(self.manager.data_root, code)
+        if not os.path.exists(db_path):
+            return {}
+        stock_db = StockDB(code, self.manager.data_root, read_only=True)
+        try:
+            conn = stock_db.conn
+            exists = conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_name = 'kline_1d'"
+            ).fetchone()
+            if not exists or not int(exists[0] or 0):
+                return {}
+            columns = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'kline_1d'"
+                ).fetchall()
+            }
+            valid_sql = (
+                "COUNT(DISTINCT CASE WHEN tradestatus IS NOT NULL "
+                "AND isfinite(TRY_CAST(tradestatus AS DOUBLE)) THEN time END)"
+                if "tradestatus" in columns
+                else "0"
+            )
+            def _date_param(value):
+                text = str(value or "").strip()[:10].replace('-', '')
+                if len(text) >= 8 and text[:8].isdigit():
+                    return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+                return str(value or "")
+            rows = conn.execute(
+                f"""
+                SELECT strftime(time, '%Y%m%d') AS date_str,
+                       COUNT(DISTINCT time) AS total_rows,
+                       {valid_sql} AS valid_rows
+                FROM kline_1d
+                WHERE time IS NOT NULL
+                  AND time >= CAST(? AS DATE)
+                  AND time < CAST(? AS DATE) + INTERVAL 1 DAY
+                GROUP BY 1
+                """,
+                [_date_param(self.start_date), _date_param(self.end_date)],
+            ).fetchall()
+            return {
+                str(row[0]): {
+                    'total_rows': int(row[1] or 0),
+                    'valid_rows': int(row[2] or 0),
+                }
+                for row in rows
+                if row and row[0] is not None
+            }
+        finally:
+            try:
+                stock_db.close()
+            except Exception:
+                pass
+
+    def _indicator_ranges_from_coverage(self, stock_code: str, coverage):
+        from datetime import time as datetime_time
+        from .incremental import group_missing_trade_dates, normalize_date8
+
         now = datetime.now()
         today8 = now.strftime('%Y%m%d')
         local_dates = []
@@ -4211,7 +4371,12 @@ class BaoStockIndicatorImportThread(QThread):
                 raise RuntimeError(self.request_tracker.limit_message)
             self.request_count.emit(self.request_tracker.get_count())
         fields = ['date', 'code'] + self.indicators
-        rs = bs.query_history_k_data_plus(
+        try:
+            from baostock_auth import query_history_k_data_plus_bulk
+        except ImportError:
+            from ..baostock_auth import query_history_k_data_plus_bulk
+        rs = query_history_k_data_plus_bulk(
+            bs,
             stock,
             ','.join(fields),
             start_date=self.start_date,
@@ -4302,28 +4467,57 @@ class BaoStockIndicatorImportThread(QThread):
 
             tasks = []
             planned_stocks = set()
-            for stock_code in self.stocks:
-                try:
-                    ranges, local_count = self._indicator_download_ranges(stock_code)
-                    if local_count <= 0:
-                        results['no_local_daily'] += 1
-                        self.status.emit(f"○ {stock_code} 没有可匹配的本地日线，跳过指标请求")
-                    elif not ranges:
-                        results['up_to_date'] += 1
-                    else:
-                        planned_stocks.add(stock_code)
-                        for range_start, range_end in ranges:
-                            tasks.append((stock_code, range_start, range_end))
-                except Exception as exc:
-                    results['failed'] += 1
-                    self.status.emit(f"✗ {stock_code} 指标增量扫描失败: {exc}")
-                finally:
+            scan_stocks = list(self.stocks)
+            scan_results = {}
+            if scan_stocks:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                scan_workers = max(1, min(self.scan_workers, len(scan_stocks)))
+                self.status.emit(
+                    f"使用 {scan_workers} 个线程并行扫描指标缺口..."
+                )
+
+                def _scan_one(code):
                     try:
-                        self.manager.close_stock_connection(
-                            stock_code, skip_checkpoint=True,
-                        )
-                    except Exception:
-                        pass
+                        coverage = self._indicator_coverage_readonly(code)
+                        ranges, local_count = self._indicator_ranges_from_coverage(code, coverage)
+                        return code, (ranges, local_count), None
+                    except Exception as exc:
+                        return code, None, exc
+
+                with ThreadPoolExecutor(max_workers=scan_workers) as pool:
+                    future_map = {
+                        pool.submit(_scan_one, code): code for code in scan_stocks
+                    }
+                    done_count = 0
+                    for future in as_completed(future_map):
+                        code, payload, error = future.result()
+                        scan_results[code] = (payload, error)
+                        done_count += 1
+                        if (
+                            done_count == 1
+                            or done_count % 200 == 0
+                            or done_count >= len(scan_stocks)
+                        ):
+                            self.status.emit(
+                                f"扫描指标缺口（{done_count}/{len(scan_stocks)}）..."
+                            )
+
+            for stock_code in scan_stocks:
+                payload, scan_error = scan_results.get(stock_code, (None, "扫描未返回结果"))
+                if scan_error is not None:
+                    results['failed'] += 1
+                    self.status.emit(f"✗ {stock_code} 指标增量扫描失败: {scan_error}")
+                    continue
+                ranges, local_count = payload
+                if local_count <= 0:
+                    results['no_local_daily'] += 1
+                    continue
+                if not ranges:
+                    results['up_to_date'] += 1
+                    continue
+                planned_stocks.add(stock_code)
+                for range_start, range_end in ranges:
+                    tasks.append((stock_code, range_start, range_end))
 
             total_tasks = len(tasks)
             completed_tasks = 0
@@ -4350,6 +4544,9 @@ class BaoStockIndicatorImportThread(QThread):
             next_submit = 0
             in_flight = 0
             id_to_task = {}
+            from collections import Counter
+            indicator_task_counts = Counter(item[0] for item in tasks)
+            direct_data_root = getattr(self.manager, "data_root", None)
 
             def consume_request() -> bool:
                 if not self.request_tracker:
@@ -4369,12 +4566,18 @@ class BaoStockIndicatorImportThread(QThread):
                     self.status.emit(self.request_tracker.limit_message)
                     return False
                 stock_code, range_start, range_end = tasks[next_submit]
+                direct = bool(
+                    direct_data_root
+                    and indicator_task_counts.get(stock_code, 0) == 1
+                )
                 task_id = importer.add_indicator_task(
                     stock_code,
                     self._to_baostock_code(stock_code),
                     range_start,
                     range_end,
                     self.fetch_indicators,
+                    direct_write=direct,
+                    data_root=direct_data_root if direct else None,
                 )
                 id_to_task[task_id] = (stock_code, range_start, range_end)
                 next_submit += 1
@@ -4411,7 +4614,16 @@ class BaoStockIndicatorImportThread(QThread):
                 stock_code = (task or ('', '', ''))[0] or result.get('stock_code', '')
                 indicator_df = None
                 try:
-                    if result.get('success'):
+                    if result.get('success') and result.get('written_by_worker'):
+                        direct_records = int(result.get('records') or 0)
+                        if direct_records <= 0:
+                            results['empty'] += 1
+                            self.status.emit(f"○ {stock_code} 无匹配的本地日线，已跳过指标")
+                        else:
+                            results['success'] += 1
+                            results['total_records'] += direct_records
+                            self.status.emit(f"✓ {stock_code} 指标更新 {direct_records} 条日线")
+                    elif result.get('success'):
                         df_dict = result.get('df_dict')
                         indicator_df = dict_to_dataframe(df_dict) if df_dict else pd.DataFrame()
                         if indicator_df is None or indicator_df.empty:
@@ -4461,22 +4673,40 @@ class BaoStockIndicatorImportThread(QThread):
                 self._mp_importer = None
             if self._is_running and not self.force_refresh:
                 unresolved_count = 0
-                for stock_code in planned_stocks:
-                    try:
-                        ranges, _ = self._indicator_download_ranges(stock_code)
-                        if ranges:
-                            # 复核清单按范围展示即可；精确日期仍可由下一次扫描恢复。
-                            unresolved_count += len(ranges)
-                    except Exception as exc:
-                        unresolved_count += 1
-                        self.status.emit(f"警告：{stock_code} 指标导入后复核失败: {exc}")
-                    finally:
+                verify_stocks = list(planned_stocks)
+                if verify_stocks:
+                    from concurrent.futures import ThreadPoolExecutor, as_completed
+                    verify_workers = max(1, min(self.scan_workers, len(verify_stocks)))
+                    self.status.emit(
+                        f"使用 {verify_workers} 个线程并行复核指标补齐情况..."
+                    )
+
+                    def _verify_one(code):
+                        if not self._is_running:
+                            return code, None
                         try:
-                            self.manager.close_stock_connection(
-                                stock_code, skip_checkpoint=True,
-                            )
-                        except Exception:
-                            pass
+                            coverage = self._indicator_coverage_readonly(code)
+                            ranges, _ = self._indicator_ranges_from_coverage(code, coverage)
+                            return code, ranges
+                        except Exception as exc:
+                            return code, exc
+
+                    with ThreadPoolExecutor(max_workers=verify_workers) as pool:
+                        futures = {
+                            pool.submit(_verify_one, code): code
+                            for code in verify_stocks
+                        }
+                        for future in as_completed(futures):
+                            if not self._is_running:
+                                break
+                            code, outcome = future.result()
+                            if isinstance(outcome, Exception):
+                                unresolved_count += 1
+                                self.status.emit(
+                                    f"警告：{code} 指标导入后复核失败: {outcome}"
+                                )
+                            elif outcome:
+                                unresolved_count += len(outcome)
                 results['unresolved_count'] = unresolved_count
                 if unresolved_count:
                     self.status.emit(
@@ -4914,7 +5144,7 @@ class BaoStockImportDialog(QDialog):
         self.progress_bar = QProgressBar()
         progress_layout.addWidget(self.progress_bar)
         usage_layout = QHBoxLayout()
-        self.request_usage_label = QLabel("软件每日BaoStock请求上限3万次；当前：0/30000")
+        self.request_usage_label = QLabel("BaoStock API Key 套餐请求：0/1500000（无每日5万限制、无并发限制）")
         usage_layout.addWidget(self.request_usage_label)
         usage_layout.addStretch()
         progress_layout.addLayout(usage_layout)
@@ -4949,9 +5179,13 @@ class BaoStockImportDialog(QDialog):
 
         btn_layout.addWidget(QLabel("下载进程数:"))
         self.baostock_workers_spin = QSpinBox()
-        self.baostock_workers_spin.setRange(1, 4)
-        self.baostock_workers_spin.setValue(1)
-        self.baostock_workers_spin.setToolTip("BaoStock 并行下载进程数，默认 1 个最稳定，最多 4 个。2 个更快；再多服务器容易限流、断开连接，请求次数也消耗更快。")
+        self.baostock_workers_spin.setRange(1, 32)
+        try:
+            _bs_default_workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+        except Exception:
+            _bs_default_workers = 8
+        self.baostock_workers_spin.setValue(_bs_default_workers)
+        self.baostock_workers_spin.setToolTip("BaoStock v0.9.4+ API Key 无并发访问限制、无每日5万次上限；默认 8 个进程，可按需调至 1~32。")
         self.baostock_workers_spin.setFixedWidth(60)
         btn_layout.addWidget(self.baostock_workers_spin)
 
@@ -5101,7 +5335,7 @@ class BaoStockImportDialog(QDialog):
         self.indicator_progress_bar = QProgressBar()
         progress_layout.addWidget(self.indicator_progress_bar)
         usage_layout2 = QHBoxLayout()
-        self.indicator_request_usage_label = QLabel("软件每日BaoStock请求上限3万次；当前：0/30000（指标请求也计入）")
+        self.indicator_request_usage_label = QLabel("BaoStock API Key 套餐请求：0/1500000（指标请求也计入；无每日5万限制）")
         usage_layout2.addWidget(self.indicator_request_usage_label)
         usage_layout2.addStretch()
         progress_layout.addLayout(usage_layout2)
@@ -5178,7 +5412,7 @@ class BaoStockImportDialog(QDialog):
             df = pd.read_csv(file_path, dtype=str, header=None, encoding='utf-8-sig')
             if len(df) > 0 and len(df.columns) > 0:
                 first_cell = str(df.iloc[0, 0])
-                if '.SH' in first_cell or '.SZ' in first_cell or '.BJ' in first_cell:
+                if any(x in first_cell for x in ('.SH', '.SZ', '.BJ', '.CSI')):
                     raw_stocks = df.iloc[:, 0].dropna().tolist()
                 else:
                     df = pd.read_csv(file_path, dtype=str, encoding='utf-8-sig')
@@ -5377,12 +5611,12 @@ class BaoStockImportDialog(QDialog):
                 return
 
             self._refresh_request_usage_label()
-            num_workers = 1
+            num_workers = 8
             try:
                 if hasattr(self, "baostock_workers_spin") and self.baostock_workers_spin:
                     num_workers = int(self.baostock_workers_spin.value())
             except Exception:
-                num_workers = 1
+                num_workers = 8
 
             self.import_thread = BaoStockImportThread(
                 self.manager,
@@ -5459,6 +5693,10 @@ class BaoStockImportDialog(QDialog):
                 self.indicator_stop_btn.setEnabled(False)
                 return
             self._refresh_request_usage_label()
+            try:
+                ind_workers = int(self.baostock_workers_spin.value()) if hasattr(self, "baostock_workers_spin") else 8
+            except Exception:
+                ind_workers = 8
             self.indicator_thread = BaoStockIndicatorImportThread(
                 self.manager,
                 stocks,
@@ -5466,6 +5704,7 @@ class BaoStockImportDialog(QDialog):
                 end_date,
                 indicators,
                 self._request_tracker,
+                num_workers=ind_workers,
                 force_refresh=self.indicator_force_refresh_check.isChecked(),
             )
             self.indicator_thread.progress.connect(self.on_indicator_progress)
@@ -5488,8 +5727,8 @@ class BaoStockImportDialog(QDialog):
     def _refresh_request_usage_label(self):
         count = self._request_tracker.get_count()
         total = self._request_tracker.display_limit
-        self.request_usage_label.setText(f"软件每日BaoStock请求上限3万次；当前：{count}/{total}")
-        self.indicator_request_usage_label.setText(f"软件每日BaoStock请求上限3万次；当前：{count}/{total}（指标请求也计入）")
+        self.request_usage_label.setText(f"BaoStock API Key 套餐请求：{count}/{total}（无每日5万限制、无并发限制）")
+        self.indicator_request_usage_label.setText(f"BaoStock API Key 套餐请求：{count}/{total}（指标请求也计入；无每日5万限制）")
 
     def on_request_count_changed(self, count: int):
         self._refresh_request_usage_label()
@@ -5601,7 +5840,7 @@ class BaoStockImportDialog(QDialog):
         if adjustment_failed:
             summary += f"\n复权未完整的区间: {adjustment_failed}"
         if limit_reached:
-            summary += "\nBaoStock 请求保护上限已触发，未完成项保持待补"
+            summary += "\nBaoStock 套餐总请求额度（150万次）已触发，未完成项保持待补"
         if (
             adjustment_failed
             or limit_reached
@@ -6635,6 +6874,27 @@ class TushareImportDialog(QDialog):
         overwrite_layout.addStretch()
         layout.addLayout(overwrite_layout)
 
+        # 并发下载：Tushare 按股票分组的多线程并发（每只股票独立 DuckDB 库，可安全并行）
+        worker_layout = QHBoxLayout()
+        worker_layout.addWidget(QLabel("并发下载线程数:"))
+        self.tushare_workers_spin = QSpinBox()
+        self.tushare_workers_spin.setRange(1, 32)
+        try:
+            _default_workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+        except Exception:
+            _default_workers = 4
+        self.tushare_workers_spin.setValue(_default_workers)
+        self.tushare_workers_spin.setFixedWidth(70)
+        self.tushare_workers_spin.setToolTip(
+            "同时下载/写入的股票数：不同股票并发；同一股票的多个周期仍顺序处理。\n"
+            "默认 8。Tushare 单接口约 500 次/分钟，本程序已自动限速 450 次/分/接口，"
+            "并发数超过限速所需不会突破服务器限额。"
+        )
+        worker_layout.addWidget(self.tushare_workers_spin)
+        worker_layout.addWidget(QLabel("（不同股票并发下载；已自动按接口限速 450 次/分）"))
+        worker_layout.addStretch()
+        layout.addLayout(worker_layout)
+
         btn_layout = QHBoxLayout()
         self.start_btn = QPushButton("开始下载")
         self.start_btn.clicked.connect(self.start_import)
@@ -6680,7 +6940,7 @@ class TushareImportDialog(QDialog):
             if df.empty or df.shape[1] == 0:
                 return stocks
             first_cell = str(df.iloc[0, 0]).strip()
-            if any(x in first_cell for x in ('.SH', '.SZ', '.BJ')):
+            if any(x in first_cell for x in ('.SH', '.SZ', '.BJ', '.CSI')):
                 # 首行已是带市场后缀的代码，直接取第一列
                 raw_stocks = df.iloc[:, 0].dropna().tolist()
             else:
@@ -6884,9 +7144,13 @@ class TushareImportDialog(QDialog):
         use_proxy, proxy_url, api_url = self._read_proxy()
         data_root = getattr(self.manager, 'data_root', None) or ''
 
+        num_workers = int(self.tushare_workers_spin.value()) if hasattr(self, "tushare_workers_spin") else 1
         self.log_text.clear()
         self.progress_bar.setValue(0)
-        self._append_log(f"开始下载，股票 {len(stock_list)} 只，周期 {[p['period'] for p in periods]}")
+        self._append_log(
+            f"开始下载，股票 {len(stock_list)} 只，周期 {[p['period'] for p in periods]}，"
+            f"并发下载线程 {num_workers} 个"
+        )
 
         # 导入前先释放当前进程已持有的 DuckDB 连接，避免线程启动后写入时撞锁。
         try:
@@ -6907,6 +7171,8 @@ class TushareImportDialog(QDialog):
             periods=periods,
             manager=self.manager,
             force_overwrite=self.force_overwrite_check.isChecked(),
+            num_workers=num_workers,
+            rate_limit_rpm=450,
             parent=self,
         )
         self.import_thread.progress.connect(self._on_progress)
@@ -6915,6 +7181,8 @@ class TushareImportDialog(QDialog):
         self.import_thread.lock_conflict.connect(self._on_lock_conflict)
         self.import_thread.enable_lock_prompt()
         self.import_thread.finished.connect(self._on_finished)
+        if hasattr(self, "tushare_workers_spin"):
+            self.tushare_workers_spin.setEnabled(False)
         self.import_thread.start()
 
     def _on_lock_conflict(self, info: dict):
@@ -7051,6 +7319,8 @@ class TushareImportDialog(QDialog):
 
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        if hasattr(self, "tushare_workers_spin"):
+            self.tushare_workers_spin.setEnabled(True)
         self.import_eta_label.setText("已完成")
         self._append_log(f"{'[完成]' if ok else '[部分失败]'} {summary}")
         lock_skipped = results.get("lock_skipped", [])

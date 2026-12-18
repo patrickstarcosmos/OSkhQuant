@@ -1938,6 +1938,11 @@ class KhQuantGUI(QMainWindow):
         self.duckdb_viewer_action.setToolTip("打开 DuckDB 本地数据管理，用 BaoStock / Tushare 下载数据")
         self.duckdb_viewer_action.triggered.connect(self.open_duckdb_viewer)
 
+        # 多核批量回测：把多套独立回测（参数网格/多情景）放进进程池并行执行
+        self.parallel_backtest_action = toolbar.addAction("多核批量回测")
+        self.parallel_backtest_action.setToolTip("多核并行跑参数网格 / 多情景独立回测（结果汇总为 CSV）")
+        self.parallel_backtest_action.triggered.connect(self.open_parallel_backtest_dialog)
+
         # 添加分隔符
         toolbar.addSeparator()
 
@@ -2287,7 +2292,7 @@ class KhQuantGUI(QMainWindow):
 
             # 检查是否有数据库文件
             has_data = False
-            for market in ['SH', 'SZ', 'BJ']:
+            for market in ['SH', 'SZ', 'BJ', 'CSI']:
                 market_path = os.path.join(duckdb_data_path, market)
                 if os.path.exists(market_path):
                     # 检查目录下是否有.db文件
@@ -3553,6 +3558,35 @@ class KhQuantGUI(QMainWindow):
                 logging.info(message)
         except Exception as e:
             print(f"状态栏更新失败: {message}")  # 错误时至少输出到控制台
+
+    def open_parallel_backtest_dialog(self):
+        """打开「多核批量回测」对话框：用当前界面配置快照做多进程参数扫描/多情景并行。"""
+        if getattr(self, "strategy_is_running", False):
+            QMessageBox.warning(self, "正在运行", "当前有回测在运行，请等待完成或先停止后再打开多核批量回测。")
+            return
+        try:
+            from khParallelBacktestUI import ParallelBacktestDialog
+            runtime_config = self._build_runtime_config_for_run()
+            raw_strategy = runtime_config.get("strategy_file", "") or ""
+            if raw_strategy:
+                try:
+                    strategy_to_run = self._resolve_strategy_file_path(raw_strategy)
+                except Exception:
+                    strategy_to_run = raw_strategy
+                if strategy_to_run:
+                    runtime_config["strategy_file"] = strategy_to_run
+            if not str(runtime_config.get("strategy_file", "") or "").strip():
+                QMessageBox.warning(self, "缺少策略", "请先加载一个策略配置，再使用多核批量回测。")
+                return
+            data_path = self._ensure_duckdb_data_path()
+            dialog = ParallelBacktestDialog(self, base_config=runtime_config, data_path=data_path)
+            dialog.exec_()
+        except Exception as e:
+            try:
+                self.log_error("打开多核批量回测失败", e)
+            except Exception:
+                logging.exception("打开多核批量回测失败")
+            QMessageBox.critical(self, "多核批量回测", f"无法打开多核批量回测：\n{e}")
 
     def start_strategy(self):
         # 点击开始时先校验，失败不创建线程、不写临时配置、不做行情初始化。
@@ -7159,7 +7193,7 @@ class KhQuantGUI(QMainWindow):
             QTimer.singleShot(1000, lambda: self._suggest_download_if_empty(data_dir))
             return
         stock_dbs = 0
-        for market in ('SH', 'SZ', 'BJ'):
+        for market in ('SH', 'SZ', 'BJ', 'CSI'):
             market_dir = os.path.join(data_dir, market)
             if not os.path.isdir(market_dir):
                 continue

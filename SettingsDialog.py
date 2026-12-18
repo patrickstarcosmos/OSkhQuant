@@ -1387,6 +1387,43 @@ class SettingsDialog(QDialog):
 
         data_tab_layout.addWidget(tushare_group)
 
+        # --- BaoStock 接口配置（v0.9.4+ API Key） ---
+        baostock_group = QGroupBox("BaoStock 接口配置")
+        baostock_group.setStyleSheet(groupbox_style)
+        baostock_layout = QVBoxLayout(baostock_group)
+        baostock_layout.setSpacing(10)
+        bs_key_row = QHBoxLayout()
+        bs_key_label = QLabel("API Key:")
+        bs_key_label.setStyleSheet("color: #E0E0E0;")
+        bs_key_label.setFixedWidth(label_width)
+        self.baostock_api_key_edit = QLineEdit()
+        self.baostock_api_key_edit.setEchoMode(QLineEdit.Password)
+        self.baostock_api_key_edit.setPlaceholderText("BaoStock v0.9.4+ API Key（bs-开头）")
+        self.baostock_api_key_edit.setStyleSheet(lineedit_style)
+        _bs_key_raw = self.settings.value('baostock_api_key', '')
+        if _bs_key_raw:
+            try:
+                self.baostock_api_key_edit.setText(base64.b64decode(str(_bs_key_raw).encode()).decode())
+            except Exception:
+                self.baostock_api_key_edit.setText(str(_bs_key_raw))
+        self.baostock_api_key_toggle_btn = QPushButton("显示")
+        self.baostock_api_key_toggle_btn.setCheckable(True)
+        self.baostock_api_key_toggle_btn.setFixedWidth(55)
+        self.baostock_api_key_toggle_btn.setStyleSheet(btn_style)
+        self.baostock_api_key_toggle_btn.toggled.connect(self._toggle_baostock_api_key_visibility)
+        bs_key_row.addWidget(bs_key_label)
+        bs_key_row.addWidget(self.baostock_api_key_edit)
+        bs_key_row.addWidget(self.baostock_api_key_toggle_btn)
+        baostock_layout.addLayout(bs_key_row)
+        bs_hint = QLabel(
+            "API Key 本地 base64 编码保存。BaoStock 需升级到 v0.9.4+；新版 API Key 支持约 150 万次请求，"
+            "无并发访问限制、无每日 5 万次上限（具体额度以服务商套餐为准）。"
+        )
+        bs_hint.setStyleSheet("color: #888888; font-size: 12px;")
+        bs_hint.setWordWrap(True)
+        baostock_layout.addWidget(bs_hint)
+        data_tab_layout.addWidget(baostock_group)
+
         data_tab_layout.addStretch()
 
         # ============ 底部按钮布局(所有标签页共用) ============
@@ -1518,6 +1555,12 @@ class SettingsDialog(QDialog):
             QLineEdit.Normal if checked else QLineEdit.Password
         )
         self.tushare_token_toggle_btn.setText("隐藏" if checked else "显示")
+
+    def _toggle_baostock_api_key_visibility(self, checked: bool):
+        self.baostock_api_key_edit.setEchoMode(
+            QLineEdit.Normal if checked else QLineEdit.Password
+        )
+        self.baostock_api_key_toggle_btn.setText("隐藏" if checked else "显示")
 
 
     @staticmethod
@@ -1856,6 +1899,18 @@ class SettingsDialog(QDialog):
             proxy_url = self._normalize_url_text(self.tushare_proxy_url_edit.text())
             self.tushare_proxy_url_edit.setText(proxy_url)
             self.settings.setValue('tushare_proxy_url', proxy_url)
+
+            # 保存 BaoStock API Key（与 Tushare Token 一致做 base64 本地混淆）
+            bs_key_plain = self.baostock_api_key_edit.text().strip()
+            if bs_key_plain:
+                if not bs_key_plain.startswith("bs-"):
+                    QMessageBox.warning(self, "BaoStock API Key 无效", "API Key 应以 bs- 开头")
+                    self.baostock_api_key_edit.setFocus()
+                    return
+                bs_key_b64 = base64.b64encode(bs_key_plain.encode()).decode()
+            else:
+                bs_key_b64 = ''
+            self.settings.setValue('baostock_api_key', bs_key_b64)
 
             success_message = "设置已保存"
             if ui_scale_changed:

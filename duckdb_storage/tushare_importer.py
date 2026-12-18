@@ -171,7 +171,8 @@ def is_tushare_index_code(ts_code: str) -> bool:
     """识别当前 KH 股票代码体系中应走 ``index_daily`` 的常见指数。"""
     code, _, market = str(ts_code or "").strip().upper().partition(".")
     return (
-        (market == "SH" and code.startswith("000"))
+        market == "CSI"  # 中证/国证跨市场指数（中证全指/中证A50/中证2000/中证红利等）
+        or (market == "SH" and code.startswith("000"))
         or (market == "SZ" and code.startswith("399"))
         or (market == "BJ" and code.startswith("899"))
     )
@@ -264,6 +265,7 @@ class TushareImporter:
         use_proxy: bool = False,
         proxy_url: str  = "",
         api_url:   str  = "",
+        rate_limiter=None,
     ):
         """
         Args:
@@ -271,6 +273,7 @@ class TushareImporter:
             use_proxy : 是否使用代理
             proxy_url : 代理地址，如 http://127.0.0.1:7890
             api_url   : 自定义 API 数据接口根地址；留空使用 Tushare 官方 HTTPS 接口
+            rate_limiter: 可选的线程安全限速器（acquire(api_name)），供并发导入共享
         """
         self.token     = token
         self.use_proxy = use_proxy
@@ -286,6 +289,7 @@ class TushareImporter:
         # ``if response`` 判断，会把这类响应静默变成空 DataFrame。这里缓存
         # 已确认的权限错误和合法空响应，避免对每只股票重复做协议诊断。
         self._custom_api_denied: dict[str, str] = {}
+        self._rate_limiter = rate_limiter
 
     # ------------------------------------------------------------------
     # 内部辅助
@@ -322,6 +326,8 @@ class TushareImporter:
                 error = TushareAPIError(self._custom_api_denied[method_name])
                 error.code = 'PERMISSION_DENIED'
                 raise error
+            if self._rate_limiter is not None:
+                self._rate_limiter.acquire(method_name)
             self._record_request()
 
             try:
@@ -446,7 +452,9 @@ class TushareImporter:
             return df.sort_values("trade_date", ascending=False)["trade_date"].iloc[0]
         return today
 
-    def download_adj_factor(self, ts_code: str) -> pd.DataFrame:
+    def download_adj_factor(
+        self, ts_code: str, start_date: str | None = None, end_date: str | None = None
+    ) -> pd.DataFrame:
         """
         获取全量复权因子（不限日期，确保能取到最新一条）。
 
@@ -464,7 +472,12 @@ class TushareImporter:
             method = "fund_adj"
 
         if method != "fund_adj":
-            return _prepare_adj_factor_frame(self._call(method, ts_code=ts_code))
+            kwargs = {"ts_code": ts_code}
+            if start_date:
+                kwargs["start_date"] = str(start_date)
+            if end_date:
+                kwargs["end_date"] = str(end_date)
+            return _prepare_adj_factor_frame(self._call(method, **kwargs))
 
         pages = []
         seen_dates: set[str] = set()
@@ -656,7 +669,8 @@ class TushareImporter:
         except ValueError:
             logger.warning(f"[download_index_daily] 日期格式错误: {start_date} ~ {end_date}，单次请求")
             return self._normalize_daily(
-                self._call("index_daily", ts_code=ts_code, start_date=start_date, end_date=end_date)
+                self._call("index_daily", ts_code=ts_code, start_date=start_date, end_date=end_date),
+                is_index=True,
             )
 
         if d_start > d_end:
@@ -671,7 +685,7 @@ class TushareImporter:
 
             df_chunk = self._call("index_daily", ts_code=ts_code, start_date=s, end_date=e)
             if df_chunk is not None and not df_chunk.empty:
-                chunks.append(self._normalize_daily(df_chunk))
+                chunks.append(self._normalize_daily(df_chunk, is_index=True))
 
         return self._merge_chunks(chunks, time_col="time")
 
@@ -943,8 +957,16 @@ class TushareImporter:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _normalize_daily(df: pd.DataFrame, *, amount_scale: float = 1000) -> pd.DataFrame:
-        """将 tushare daily 返回格式标准化为 DuckDB 存储格式。"""
+    def _normalize_daily(df: pd.DataFrame, *, amount_scale: float = 1000, is_index: bool = False) -> pd.DataFrame:
+        """将 tushare daily 返回格式标准化为 DuckDB 存储格式。
+
+        指数日线的数据源特性（Tushare index_daily 实测）：
+        - 基日/发布前的回测历史，部分指数只给 close（open/high/low 为 NaN 或 0）；
+        - 基日可能没有成交量/成交额。
+        对指数把缺失/非正的 open/high/low 用当日有效 close 补齐、缺失的 volume/amount 补 0，
+        避免把“只有收盘指数的基日”误判为坏 K 线（或者复权校验因个别 NaN 整列拒绝）。
+        股票/基金/可转债不走此分支，原有严格校验保持不变。
+        """
         if df is None or df.empty:
             return pd.DataFrame()
 
@@ -971,6 +993,14 @@ class TushareImporter:
         for col in ["open", "high", "low", "close", "volume", "preClose"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
+        if is_index and "close" in df.columns:
+            valid_close = df["close"].notna() & (df["close"] > 0)
+            for col in ("open", "high", "low"):
+                if col in df.columns:
+                    df[col] = df[col].where(df[col].notna() & (df[col] > 0), df["close"].where(valid_close))
+            for col in ("volume", "amount"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
         # amount：股票/基金/指数日线为千元，可转债日线为万元；统一保存元。
         if "amount" in df.columns:

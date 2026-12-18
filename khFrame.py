@@ -2016,6 +2016,9 @@ class KhQuantFramework:
         print(f"[DEBUG] 准备加载策略模块: {self.strategy_file}")
         try:
             self.strategy_module = self.load_strategy(self.strategy_file)
+            # 可选：多核批量回测/参数扫描用配置中的 strategy_params 覆盖策略模块级 params 字典。
+            # 不配置 strategy_params 时完全不改变原有行为。
+            self._apply_strategy_params_from_config()
             print(f"[DEBUG] 策略模块加载成功")
         except Exception as e:
             print(f"[DEBUG] 策略模块加载失败: {str(e)}")
@@ -2450,6 +2453,39 @@ class KhQuantFramework:
         print(f"[DEBUG] 模块代码执行完成")
 
         return strategy_module
+
+    def _apply_strategy_params_from_config(self):
+        """把 .kh / 批量回测配置里的 strategy_params 覆盖到策略模块级 params 字典。
+
+        约定：策略在模块级定义 `params = {...}`，并在 init/khHandlebar 中从 params 读取参数。
+        未配置 strategy_params 时本方法不执行任何操作，原策略回测结果不受影响。
+        """
+        overrides = self.config.config_dict.get("strategy_params")
+        if not overrides:
+            return
+        if not isinstance(overrides, dict):
+            logging.warning("配置 strategy_params 必须是字典，已忽略: %r", type(overrides).__name__)
+            return
+        params = getattr(self.strategy_module, "params", None)
+        if not isinstance(params, dict):
+            logging.warning(
+                "配置提供了 strategy_params，但策略 %s 没有模块级 params 字典，参数覆盖未生效",
+                os.path.basename(self.strategy_file),
+            )
+            return
+        applied, unknown = [], []
+        for key, value in overrides.items():
+            if key in params:
+                params[key] = value
+                applied.append(f"{key}={value}")
+            else:
+                unknown.append(str(key))
+        self._applied_strategy_params = applied
+        self._unknown_strategy_params = unknown
+        if applied:
+            logging.info("策略参数覆盖已生效: %s", ", ".join(applied))
+        if unknown:
+            logging.warning("strategy_params 中这些键不在策略 params 中，未应用: %s", ", ".join(unknown))
         
     def init_trader_and_account(self):
         """初始化交易接口和账户"""

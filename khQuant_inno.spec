@@ -31,6 +31,8 @@ release_root_python_sources = [
     'khDataSource.py',
     'khDynamicLoader.py',
     'khFrame.py',
+    'khParallelBacktest.py',
+    'khParallelBacktestUI.py',
     'khPathUtils.py',
     'khQTTools.py',
     'khQuantImport.py',

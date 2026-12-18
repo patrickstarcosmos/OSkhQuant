@@ -50,6 +50,7 @@ DEFAULTS = {
     "tushare_api_url": "",
     "tushare_use_proxy": False,
     "tushare_proxy_url": "",
+    "baostock_api_key": "",
     "baostock_enabled": False,
     "risk_free_rate": 0.03,
     "volume_limit_enabled": False,

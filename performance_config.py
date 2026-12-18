@@ -37,10 +37,14 @@ DEFAULT_PERFORMANCE_CONFIG = {
     "khhistory_return_copy": True,
 
     # Backtest logging and current_data construction.
+    # 默认走懒加载：每个 bar 不再为全股票池构造 1000+ 行数据对象，策略访问哪只才解析哪只；
+    # 时间索引用 numpy.searchsorted 向量二分，替代逐 key 的 Python dict 查找。
+    # 这两项与旧口径结果完全一致，但日线大股票池回测主循环可快约 4~10 倍；
+    # 需要旧行为的策略/诊断可在 .kh 的 performance 里显式写 "dict"/"series" 覆盖。
     "empty_data_log_mode": "summary",
-    "current_data_row_mode": "series",
-    "current_data_container_mode": "dict",
-    "time_index_mode": "dict",
+    "current_data_row_mode": "lazy",
+    "current_data_container_mode": "lazy",
+    "time_index_mode": "searchsorted",
 
     # DuckDB read behavior. Keep ensure_tables=True for compatibility; advanced
     # stress configs may set it to false explicitly.

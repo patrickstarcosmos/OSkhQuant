@@ -617,9 +617,12 @@ def validate_overwrite_frame(
     checked["_trade_date"] = parsed_time.dt.strftime("%Y%m%d")
     checked["_opening"] = parsed_time.dt.strftime("%H:%M:%S") == OPENING_AUCTION_TIME
     valid_mask = checked[list(required)].notna().all(axis=1)
+    import numpy as np
     for column in required:
-        numeric = pd.to_numeric(checked[column], errors="coerce")
-        valid_mask &= numeric.notna() & numeric.map(math.isfinite)
+        numeric = pd.to_numeric(checked[column], errors="coerce").to_numpy(
+            dtype=float, na_value=np.nan
+        )
+        valid_mask &= np.isfinite(numeric)
     checked["_valid"] = valid_mask
     returned = set(checked["_trade_date"].tolist())
     absent_allowed = {
@@ -884,9 +887,12 @@ def validate_adjustment_coverage(
     if missing_columns:
         raise ValueError("复权结果缺少字段: " + ", ".join(missing_columns))
     invalid_columns = []
+    import numpy as np
     for column in required:
-        numeric = pd.to_numeric(adjusted_frame[column], errors="coerce")
-        if numeric.isna().any() or not numeric.map(math.isfinite).all():
+        numeric = pd.to_numeric(
+            adjusted_frame[column], errors="coerce"
+        ).to_numpy(dtype=float, na_value=np.nan)
+        if not np.isfinite(numeric).all():
             invalid_columns.append(column)
     if invalid_columns:
         raise ValueError(

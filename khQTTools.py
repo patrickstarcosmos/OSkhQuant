@@ -274,9 +274,8 @@ def _fetch_baostock_trade_days(start_date: str, end_date: str):
     _sock.setdefaulttimeout(15)  # baostock login/query 为裸socket无超时, 加进程级超时防网络抽风时无限挂起
     try:
         import baostock as bs
-        from baostock_proxy import enable_baostock_proxy
-
-        enable_baostock_proxy()
+        from baostock_auth import configure_baostock
+        configure_baostock(bs, socket_timeout=15)
 
         lg = bs.login()
         if lg.error_code != "0":
@@ -406,7 +405,7 @@ def normalize_stock_code(stock_code: str) -> str:
                 return f"{second}.{first.upper()}"
 
             # 标准格式 (000300.SH 或 000001.SZ) - 代码在前，市场在后
-            elif first.isdigit() and len(first) == 6 and second.upper() in ('SH', 'SZ', 'BJ'):
+            elif first.isdigit() and len(first) == 6 and second.upper() in ('SH', 'SZ', 'BJ', 'CSI'):
                 return f"{first}.{second.upper()}"
 
     # 如果没有市场后缀或格式不对，返回原值
@@ -604,7 +603,7 @@ def get_price_decimals(data: Dict = None, stock_code: str = None) -> int:
     compact = code.replace("SH.", "").replace("SZ.", "").replace("BJ.", "")
     compact = compact.split(".", 1)[0]
     if (
-        code.endswith((".SH", ".SZ", ".BJ"))
+        code.endswith((".SH", ".SZ", ".BJ", ".CSI"))
         or code.startswith(("SH.", "SZ.", "BJ."))
         or (len(compact) == 6 and compact.isdigit())
     ):
@@ -1503,7 +1502,7 @@ def check_duckdb_data_integrity(
 
     # ========== 优化: 预先扫描存在的数据库文件 ==========
     existing_dbs = set()
-    for market in ['SH', 'SZ', 'BJ']:
+    for market in ['SH', 'SZ', 'BJ', 'CSI']:
         market_dir = os.path.join(duckdb_data_path, market)
         if os.path.exists(market_dir):
             try:
@@ -2678,14 +2677,49 @@ def _empty_stock_list_dict():
 
 
 def _important_indices():
+    # 与随包的 data/指数_股票列表.csv 保持同一份常用指数（含 .CSI 跨市场中证指数）。
     return [
         {'code': '000001.SH', 'name': '上证指数'},
+        {'code': '399106.SZ', 'name': '深证综指'},
         {'code': '399001.SZ', 'name': '深证成指'},
+        {'code': '399101.SZ', 'name': '中小综指'},
+        {'code': '399005.SZ', 'name': '中小100'},
         {'code': '399006.SZ', 'name': '创业板指'},
+        {'code': '399102.SZ', 'name': '创业板综'},
+        {'code': '399673.SZ', 'name': '创业板50'},
         {'code': '000688.SH', 'name': '科创50'},
+        {'code': '000698.SH', 'name': '科创100'},
+        {'code': '000680.SH', 'name': '科创综指'},
+        {'code': '899050.BJ', 'name': '北证50'},
         {'code': '000300.SH', 'name': '沪深300'},
+        {'code': '000016.SH', 'name': '上证50'},
+        {'code': '000010.SH', 'name': '上证180'},
+        {'code': '000009.SH', 'name': '上证380'},
+        {'code': '000903.SH', 'name': '中证A100'},
         {'code': '000905.SH', 'name': '中证500'},
-        {'code': '000852.SH', 'name': '中证1000'}
+        {'code': '000906.SH', 'name': '中证800'},
+        {'code': '000852.SH', 'name': '中证1000'},
+        {'code': '932000.CSI', 'name': '中证2000'},
+        {'code': '000510.SH', 'name': '中证A500'},
+        {'code': '930050.CSI', 'name': '中证A50'},
+        {'code': '000985.CSI', 'name': '中证全指'},
+        {'code': '399330.SZ', 'name': '深证100'},
+        {'code': '399007.SZ', 'name': '深证300'},
+        {'code': '399303.SZ', 'name': '国证2000'},
+        {'code': '399311.SZ', 'name': '国证1000'},
+        {'code': '399310.SZ', 'name': '国证A50'},
+        {'code': '399324.SZ', 'name': '深证红利'},
+        {'code': '000015.SH', 'name': '红利指数'},
+        {'code': '000922.CSI', 'name': '中证红利'},
+        {'code': '930955.CSI', 'name': '红利低波100'},
+        {'code': '399997.SZ', 'name': '中证白酒'},
+        {'code': '399989.SZ', 'name': '中证医疗'},
+        {'code': '399967.SZ', 'name': '中证军工'},
+        {'code': '000685.SH', 'name': '科创芯片'},
+        {'code': '399976.SZ', 'name': 'CS新能车'},
+        {'code': '399808.SZ', 'name': '中证新能'},
+        {'code': '399975.SZ', 'name': '证券公司'},
+        {'code': '399986.SZ', 'name': '中证银行'},
     ]
 
 
@@ -2771,11 +2805,9 @@ def get_stock_list_from_baostock(queue=None, listing_dates_dir=None):
             queue.put(("progress", message))
         print(f"[更新进度] {message}", flush=True)
 
-    from baostock_proxy import enable_baostock_proxy
-
     old_timeout = _socket.getdefaulttimeout()
-    _socket.setdefaulttimeout(20)
-    enable_baostock_proxy()
+    from baostock_auth import configure_baostock
+    configure_baostock(bs, socket_timeout=20)
     lg = bs.login()
     if lg.error_code != '0':
         raise RuntimeError(f"BaoStock 登录失败: {lg.error_msg or lg.error_code}")

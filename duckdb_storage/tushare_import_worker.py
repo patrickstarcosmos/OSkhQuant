@@ -10,14 +10,22 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
+import threading
+import time
 import traceback
+from collections import deque
 from datetime import datetime, timedelta
 from threading import Event, Lock
 from typing import List, Dict, Any
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from .tushare_importer import TushareImporter, is_tushare_index_code
+from .tushare_importer import (
+    TushareImporter,
+    is_tushare_index_code,
+    is_convertible_bond_code,
+)
 from .manager import DuckDBManager
 from .lock_retry import is_duckdb_lock_error, parse_duckdb_lock_error
 from .incremental import (
@@ -51,6 +59,55 @@ class _AbortImport(RuntimeError):
     """用户选择终止 Tushare 补充任务。"""
 
 
+class _NoWritePlanManager:
+    """扫描规划代理：抑制逐股日线归一化写事务，只做只读覆盖检查。"""
+
+    read_only = True
+    normalize_daily_timestamps = None
+
+    def __init__(self, manager):
+        self._manager = manager
+
+    def __getattr__(self, name):
+        return getattr(self._manager, name)
+
+
+class _PerInterfaceRateLimiter:
+    """线程安全的按接口令牌桶（Tushare 实测单接口约 500 次/分，默认 450 留余量）。
+
+    并发线程共享同一个实例；同一接口的请求按固定间隔放行，不同接口各自计时。
+    顺带统计总请求数与最近 60 秒请求数，供进度显示。
+    """
+
+    def __init__(self, rpm: int = 450):
+        self.rpm = max(1, int(rpm or 450))
+        self.interval = 60.0 / self.rpm
+        self._lock = Lock()
+        self._next_at: Dict[str, float] = {}
+        self._total = 0
+        self._times = deque()
+
+    def acquire(self, api_name: str = "_"):
+        key = str(api_name or "_")
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                nxt = self._next_at.get(key, 0.0)
+                if now >= nxt:
+                    self._next_at[key] = now + self.interval
+                    self._total += 1
+                    self._times.append(now)
+                    while self._times and now - self._times[0] > 60.0:
+                        self._times.popleft()
+                    return
+                wait = nxt - now
+            time.sleep(min(max(wait, 0.0), 0.25))
+
+    def stats(self):
+        with self._lock:
+            return self._total, len(self._times)
+
+
 class TushareImportThread(QThread):
     """
     Tushare 数据下载线程
@@ -82,6 +139,8 @@ class TushareImportThread(QThread):
         manager:         DuckDBManager,
         api_url:         str = "",
         force_overwrite: bool = False,
+        num_workers:     int = 1,
+        rate_limit_rpm:  int = 450,
         parent=None,
     ):
         """
@@ -112,6 +171,16 @@ class TushareImportThread(QThread):
         self.periods         = periods
         self.manager         = manager
         self.force_overwrite = force_overwrite
+        try:
+            self.num_workers = max(1, min(64, int(num_workers or 1)))
+        except Exception:
+            self.num_workers = 1
+        try:
+            self.rate_limit_rpm = max(60, min(500, int(rate_limit_rpm or 450)))
+        except Exception:
+            self.rate_limit_rpm = 450
+        self._worker_local = threading.local()
+        self._lock_request_guard = Lock()
         self._stop_flag      = False
         self._lock_decision_event = Event()
         self._lock_decision_guard = Lock()
@@ -120,6 +189,22 @@ class TushareImportThread(QThread):
         self._benchmark_unresolved: List[str] = []
         self._benchmark_error = ""
         self.last_results: Dict[str, Any] = {}
+
+    def _make_importer(self, limiter=None):
+        return TushareImporter(
+            token=self.token,
+            use_proxy=self.use_proxy,
+            proxy_url=self.proxy_url,
+            api_url=self.api_url,
+            rate_limiter=limiter,
+        )
+
+    def _get_thread_importer(self, limiter):
+        importer = getattr(self._worker_local, "importer", None)
+        if importer is None:
+            importer = self._make_importer(limiter)
+            self._worker_local.importer = importer
+        return importer
 
     def stop(self):
         """请求停止（线程检查此标志后会在下一个股票处退出）。"""
@@ -139,17 +224,19 @@ class TushareImportThread(QThread):
             self._lock_decision_event.set()
 
     def _request_lock_resolution(self, info: dict) -> str:
-        if not self._lock_prompt_enabled:
-            return "skip"
-        with self._lock_decision_guard:
-            self._lock_decision = None
-            self._lock_decision_event.clear()
-        self.lock_conflict.emit(info)
-        while not self._stop_flag:
-            if self._lock_decision_event.wait(0.2):
-                break
-        with self._lock_decision_guard:
-            return self._lock_decision or ("abort" if self._stop_flag else "skip")
+        # 多个下载线程同时撞到外部占用时，弹窗决策一次只处理一个，避免并发弹窗串回答。
+        with self._lock_request_guard:
+            if not self._lock_prompt_enabled:
+                return "skip"
+            with self._lock_decision_guard:
+                self._lock_decision = None
+                self._lock_decision_event.clear()
+            self.lock_conflict.emit(info)
+            while not self._stop_flag:
+                if self._lock_decision_event.wait(0.2):
+                    break
+            with self._lock_decision_guard:
+                return self._lock_decision or ("abort" if self._stop_flag else "skip")
 
     def _release_lock_target(self, mgr: DuckDBManager, stock_code: str, info: dict):
         """重试前丢弃本进程缓存的失效连接，避免一直复用同一个锁状态。"""
@@ -224,12 +311,19 @@ class TushareImportThread(QThread):
         normal_unresolved = (
             set(plan.missing_dates) | set(plan.partial_dates)
         ) - anomalous
-        specs = [
-            (*full_range(period, start, end), False)
-            for start, end in group_missing_trade_dates(
-                normal_unresolved, plan.expected_dates,
-            )
-        ]
+        grouped_ranges = list(group_missing_trade_dates(
+            normal_unresolved, plan.expected_dates,
+        ))
+        if period == "1d" and grouped_ranges:
+            # 日线接口一次可取较长区间。很多基金/ETF历史里零星缺口被拆成
+            # 几十个请求，会直接打满接口限速；合并为最早缺口~最晚缺口一次取回，
+            # 写库仍由 merge_missing 只补缺失行。
+            specs = [(*full_range(period, grouped_ranges[0][0], grouped_ranges[-1][1]), False)]
+        else:
+            specs = [
+                (*full_range(period, start, end), False)
+                for start, end in grouped_ranges
+            ]
         specs.extend(
             (*full_range(period, date8, date8), True)
             for date8 in sorted(anomalous)
@@ -386,6 +480,631 @@ class TushareImportThread(QThread):
     # 主逻辑
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _new_result_delta() -> Dict[str, Any]:
+        return {
+            "success": 0, "up_to_date": 0, "failed": 0, "no_data": 0,
+            "partial": 0, "skipped": 0, "total_records": 0,
+            "adjustment_updated": 0, "adjustment_failed": 0,
+            "adjustment_errors": [], "unresolved": [], "lock_skipped": [], "errors": [],
+        }
+
+    def _prepare_batch_daily_cache(self, importer, latest_trade_date):
+        """一次性拉取最新交易日全市场股票日线/因子，供逐股快速增量使用。"""
+        self._batch_latest_date = None
+        self._batch_daily_map = {}
+        self._batch_factor_latest = {}
+        self._batch_factor_prev = {}
+        try:
+            import pandas as pd
+
+            if not latest_trade_date or not hasattr(importer, "_call"):
+                return
+            if not any(str(p.get("period")) == "1d" for p in (self.periods or [])):
+                return
+            latest8 = normalize_date8(latest_trade_date)
+            df_all = importer._call("daily", trade_date=latest8)
+            if df_all is None or df_all.empty or "ts_code" not in df_all.columns:
+                return
+            df_all = TushareImporter._normalize_daily(df_all, amount_scale=1000)
+            if df_all is None or df_all.empty or "ts_code" not in df_all.columns:
+                return
+            daily_map = {}
+            for code, group in df_all.groupby("ts_code", sort=False):
+                daily_map[str(code)] = group.drop(columns=["ts_code"], errors="ignore").reset_index(drop=True)
+            if not daily_map:
+                return
+            df_latest = importer._call("adj_factor", trade_date=latest8)
+            df_prev = None
+            # 上一交易日因子单独批量请求，用于确认今日是否发生除权除息。
+            from khQTTools import get_trade_days_set
+            probe_start = (
+                datetime.strptime(latest8, "%Y%m%d") - timedelta(days=35)
+            ).strftime("%Y%m%d")
+            days = sorted(
+                normalize_date8(d) for d in (get_trade_days_set(probe_start, latest8) or ())
+                if normalize_date8(d) < latest8
+            )
+            if days:
+                df_prev = importer._call("adj_factor", trade_date=days[-1])
+            factor_latest = {}
+            factor_prev = {}
+            if df_latest is not None and not df_latest.empty and "ts_code" in df_latest.columns:
+                for _, row in df_latest.iterrows():
+                    code = str(row.get("ts_code") or "")
+                    try:
+                        factor_latest[code] = float(row.get("adj_factor"))
+                    except Exception:
+                        pass
+            if df_prev is not None and not df_prev.empty and "ts_code" in df_prev.columns:
+                for _, row in df_prev.iterrows():
+                    code = str(row.get("ts_code") or "")
+                    try:
+                        factor_prev[code] = float(row.get("adj_factor"))
+                    except Exception:
+                        pass
+            self._batch_daily_map = daily_map
+            self._batch_factor_latest = factor_latest
+            self._batch_factor_prev = factor_prev
+            self._batch_latest_date = latest8
+            self.log.emit(
+                f"[批量] 已预取 {latest8} 全市场日线 {len(daily_map)} 只，"
+                f"因子 {len(factor_latest)} 只；股票日线走批量快速通道"
+            )
+        except Exception as e:
+            self._batch_latest_date = None
+            self._batch_daily_map = {}
+            self._batch_factor_latest = {}
+            self._batch_factor_prev = {}
+            self.log.emit(f"[提示] 批量日线预取不可用，回退逐股下载：{e}")
+
+    def _back_adjusted_from_previous(self, mgr, stock_code, period, pre_date, new_raw):
+        """因子未变时用上一有效行的 back/raw 比例算新行后复权，保持历史基准一致。"""
+        import pandas as pd
+        date_text = f"{str(pre_date)[:4]}-{str(pre_date)[4:6]}-{str(pre_date)[6:8]}"
+        prev = self._run_lockable(
+            lambda: mgr.get_kline_data(
+                stock_code,
+                period,
+                start_time=date_text + " 00:00:00",
+                end_time=date_text + " 23:59:59",
+                fields=[
+                    "time", "open", "high", "low", "close",
+                    "open_back", "high_back", "low_back", "close_back",
+                ],
+            ),
+            mgr, stock_code, period, "读取上一有效行后复权比例",
+        )
+        if prev is None or prev.empty:
+            raise RuntimeError(f"{stock_code} {period} 缺少上一有效行，无法保持后复权基准")
+        prev = prev.sort_values("time").reset_index(drop=True)
+        last = None
+        for idx in range(len(prev) - 1, -1, -1):
+            row = prev.iloc[idx]
+            try:
+                if float(row.get("close_back")) > 0 and float(row.get("close")) > 0:
+                    last = row
+                    break
+            except Exception:
+                continue
+        if last is None:
+            raise RuntimeError(f"{stock_code} {period} 上一有效行后复权列为空")
+        out = pd.DataFrame({"time": new_raw["time"].values})
+        for field in ("open", "high", "low", "close"):
+            raw_prev = float(last.get(field))
+            back_prev = float(last.get(f"{field}_back"))
+            if raw_prev <= 0 or back_prev <= 0:
+                raise RuntimeError(f"{stock_code} {period} 上一有效行 {field} 比例无效")
+            ratio = back_prev / raw_prev
+            out[f"{field}_back"] = (
+                pd.to_numeric(new_raw[field], errors="coerce") * ratio
+            ).round(3)
+        return out
+
+    def _process_one_period(self, importer, mgr, stock_code, period_info,
+                            latest_trade_date, slot, total, factor_cache):
+        """处理一只股票的一个周期任务（线程内运行；只操作该股票自己的库与本地 delta）。"""
+        results = self._new_result_delta()
+        imported_totals: Dict[tuple, int] = {}
+        if self._stop_flag:
+            return results, imported_totals
+        period     = period_info["period"]
+        start_date = period_info["start_date"]
+        end_date   = period_info.get("end_date", "")
+        do_none    = period_info.get("adj_none",  True)
+        do_front   = period_info.get("adj_front", period_info.get("adj", False))
+        do_back    = period_info.get("adj_back",  False)
+        if is_convertible_bond_code(stock_code) and (do_front or do_back):
+            self.log.emit(
+                f"[提示] {stock_code} 可转债仅支持不复权日线，自动取消前/后复权扫描"
+            )
+            do_front = False
+            do_back = False
+        # 前复权以最新因子为基准，任何价格时间轴变化都可能影响整段。
+        # Tushare 后复权使用接口返回的全证券历史最早因子作为固定基准，
+        # 本地向前扩展不会改变旧行口径，只需失效实际变化的输入行。
+        selected_full_history_invalidation = (
+            FRONT_ADJUSTMENT_COLUMNS if (do_front or do_back) else ()
+        )
+
+        # 日线 end_date：若用户指定日期超过最新交易日（如填了未来日期）则截断，否则保留用户设定
+        if period == "1d" and latest_trade_date and end_date > latest_trade_date:
+            end_date = latest_trade_date
+
+        try:
+            # 先只以 raw OHLC 生成行情缺口。复权列单独规划，
+            # 不能因子失败就让已下载的 raw 行情无法落库。
+            raw_plan = None
+            adjustment_plan = None
+            if self.force_overwrite:
+                plan_expected_dates, ignored_open = expected_trade_dates(
+                    start_date, end_date,
+                )
+                download_specs = (
+                    [(*full_range(period, start_date, end_date), True)]
+                    if plan_expected_dates else []
+                )
+                if ignored_open:
+                    self.log.emit(
+                        f"[{slot}/{total}] [扫描] {stock_code} {period} "
+                        "尚未收盘/未来交易日不执行强制覆写"
+                    )
+            else:
+                raw_plan = self._run_lockable(
+                    lambda: self._get_incremental_plan(
+                        mgr,
+                        stock_code,
+                        period,
+                        start_date,
+                        end_date,
+                        required_columns=RAW_COMPLETENESS_COLUMNS,
+                    ),
+                    mgr, stock_code, period, "扫描增量缺口",
+                )
+                if self._stop_flag:
+                    raise _AbortImport("任务已停止")
+                download_specs = self._plan_download_specs(raw_plan, period)
+                plan_expected_dates = raw_plan.expected_dates
+                legacy_dates = tuple(getattr(raw_plan, "legacy_label_dates", ()) or ())
+                if legacy_dates:
+                    self.log.emit(
+                        f"[{slot}/{total}] [提示] {stock_code} {period} 有 "
+                        f"{len(legacy_dates)} 个交易日是按开始时间标注的旧分钟数据"
+                        f"（{legacy_dates[0]} ~ {legacy_dates[-1]}），本次不重新下载；"
+                        "如需统一为收盘时刻标注，请勾选「强制覆写已有数据」重新下载这段时间"
+                    )
+                if do_front or do_back:
+                    # 当日 raw 已有缺口时，复权列必然需要刷新；不要再为同一只
+                    # 股票执行第二次全历史覆盖扫描。只有 raw 完整时才单独检查复权列。
+                    if not download_specs:
+                        adjustment_plan = self._run_lockable(
+                            lambda: self._get_incremental_plan(
+                                mgr,
+                                stock_code,
+                                period,
+                                start_date,
+                                end_date,
+                                required_columns=required_price_columns(
+                                    front=do_front,
+                                    back=do_back,
+                                ),
+                            ),
+                            mgr, stock_code, period, "扫描复权列缺口",
+                        )
+                if self._stop_flag:
+                    raise _AbortImport("任务已停止")
+                adjustment_needed = bool(
+                    adjustment_plan and adjustment_plan.needs_download
+                )
+                if not download_specs and not adjustment_needed:
+                    results["up_to_date"] += 1
+                    return results, imported_totals
+                partial_dates = set(raw_plan.partial_dates)
+                if adjustment_plan:
+                    partial_dates.update(adjustment_plan.partial_dates)
+                if partial_dates:
+                    preview = "、".join(sorted(partial_dates)[:5])
+                    suffix = "..." if len(partial_dates) > 5 else ""
+                    self.log.emit(
+                        f"[{slot}/{total}] [扫描] {stock_code} {period} "
+                        f"发现 {len(partial_dates)} 个不完整交易日：{preview}{suffix}"
+                    )
+                if len(download_specs) > 1:
+                    self.log.emit(
+                        f"[{slot}/{total}] [扫描] {stock_code} {period} "
+                        f"raw 行情有 {len(download_specs)} 段缺口"
+                    )
+
+            adjustment_needed = bool(
+                (do_front or do_back)
+                and (
+                    download_specs
+                    or (adjustment_plan and adjustment_plan.needs_download)
+                )
+            )
+            # 正常“只新增最新交易日”的更新：先探测最近因子是否变化。
+            # 若累计因子未变，只重算新增行的前/后复权，不再每只股票都下载
+            # 全历史 adj_factor、再重写整段历史复权列。
+            incremental_adjust_ctx = None
+            batch_raw_ok = False
+            batch_latest = str(getattr(self, "_batch_latest_date", "") or "")
+            batch_daily_map = getattr(self, "_batch_daily_map", {}) or {}
+            batch_factor_latest = getattr(self, "_batch_factor_latest", {}) or {}
+            batch_factor_prev = getattr(self, "_batch_factor_prev", {}) or {}
+            if (
+                period == "1d"
+                and download_specs
+                and len(download_specs) == 1
+                and not download_specs[0][2]
+                and batch_latest
+                and stock_code in batch_daily_map
+                and normalize_date8(download_specs[0][0]) == batch_latest
+                and normalize_date8(download_specs[0][1]) == batch_latest
+            ):
+                if do_front or do_back:
+                    fl = batch_factor_latest.get(stock_code)
+                    fp = batch_factor_prev.get(stock_code)
+                    if fl is not None and fp is not None and abs(float(fl) - float(fp)) < 1e-12:
+                        batch_raw_ok = True
+                else:
+                    batch_raw_ok = True
+            if (
+                adjustment_needed
+                and not self.force_overwrite
+                and download_specs
+                and (do_front or do_back)
+            ):
+                try:
+                    pre_range = mgr.get_kline_data_range(stock_code, period)
+                    pre_last = pre_range[1] if pre_range else None
+                    pre_date = None
+                    if pre_last is not None:
+                        pre_date = (
+                            pre_last.strftime("%Y%m%d")
+                            if hasattr(pre_last, "strftime")
+                            else normalize_date8(str(pre_last)[:10])
+                        )
+                    if batch_raw_ok and pre_date:
+                        # 批量通道：已用交易日全市场接口确认今日因子未变化。
+                        incremental_adjust_ctx = {
+                            "batch_use": True,
+                            "pre_date": pre_date,
+                        }
+                    elif batch_raw_ok and (do_front or do_back):
+                        # 首日无历史行，不强行推断后复权，走逐股兜底。
+                        batch_raw_ok = False
+                    elif pre_date and all(
+                        normalize_date8(item[0]) > pre_date for item in download_specs
+                    ):
+                        probe_start = (
+                            datetime.strptime(pre_date, "%Y%m%d") - timedelta(days=15)
+                        ).strftime("%Y%m%d")
+                        cache_key = (stock_code, "recent_adj", pre_date, end_date)
+                        recent = factor_cache.get(cache_key) if factor_cache is not None else None
+                        if recent is None:
+                            recent = importer.download_adj_factor(
+                                stock_code, start_date=probe_start, end_date=end_date
+                            )
+                            if factor_cache is not None and recent is not None and not recent.empty:
+                                factor_cache[cache_key] = recent
+                        if recent is not None and not recent.empty:
+                            old_part = recent[recent["trade_date"] <= pre_date].sort_values("trade_date")
+                            new_part = recent[recent["trade_date"] > pre_date].sort_values("trade_date")
+                            if not old_part.empty and not new_part.empty:
+                                old_factor = float(old_part["adj_factor"].iloc[-1])
+                                new_factors = [
+                                    float(x) for x in new_part["adj_factor"].dropna().tolist()
+                                ]
+                                if new_factors and all(
+                                    abs(v - old_factor) < 1e-12 for v in new_factors
+                                ):
+                                    incremental_adjust_ctx = {
+                                        "factors": recent,
+                                        "pre_date": pre_date,
+                                    }
+                except Exception:
+                    incremental_adjust_ctx = None
+            if self._stop_flag:
+                raise _AbortImport("任务已停止")
+
+            try:
+                mgr.close_stock_connection(stock_code, skip_checkpoint=True)
+            except Exception:
+                pass
+
+            self.status.emit(f"[{slot}/{total}] {stock_code} [{period}]...")
+            if period == "1d" and download_specs:
+                # 仅在确实要写入时才做旧日线时间迁移；扫描阶段不再每只股票
+                # 开写事务、提交空事务并争抢 DuckDB 写锁。
+                try:
+                    mgr.normalize_daily_timestamps(stock_code)
+                except Exception:
+                    pass
+            adj_parts = [x for x, f in [("前复权", do_front), ("后复权", do_back)] if f]
+            adj_note  = f"（含{'/'.join(adj_parts)}）" if adj_parts else ""
+            total_saved = 0
+            empty_ranges = 0
+            new_raw_frames = []
+            for r_start, r_end, overwrite_range in download_specs:
+                if self._stop_flag:
+                    raise _AbortImport("任务已停止")
+                if batch_raw_ok:
+                    cached = batch_daily_map.get(stock_code)
+                    df_batch = cached.copy() if cached is not None else None
+                else:
+                    df_batch = self._download_raw_frame(
+                        importer, stock_code, period, r_start, r_end,
+                    )
+                if df_batch is None or df_batch.empty:
+                    saved = 0
+                else:
+                    short_day_evidence = {}
+                    if overwrite_range:
+                        range_start8 = normalize_date8(r_start)
+                        range_end8 = normalize_date8(r_end)
+                        # 分钟帧缺根时用同区间日线成交量核对停牌，停牌日不再
+                        # 让 --force 整日覆写被拒绝。
+                        short_day_evidence = validate_overwrite_frame_with_daily_evidence(
+                            df_batch,
+                            period,
+                            [
+                                date8 for date8 in plan_expected_dates
+                                if range_start8 <= date8 <= range_end8
+                            ],
+                            fetch_daily=(
+                                lambda s=r_start, e=r_end: self._download_raw_frame(
+                                    importer, stock_code, "1d", s, e,
+                                )
+                            ),
+                        )
+                    # 重试仅重复写库，不重复消耗 Tushare API 请求。
+                    saved = self._run_lockable(
+                        lambda frame=df_batch: mgr.save_kline_data(
+                            df=frame,
+                            stock_code=stock_code,
+                            period=period,
+                            dividend_type="none",
+                            skip_metadata=True,
+                            overwrite=overwrite_range,
+                            merge_missing=not overwrite_range,
+                            invalidate_adjustment_columns=ADJUSTMENT_COLUMNS,
+                            invalidate_adjustment_columns_full_history=(
+                                ()
+                                if incremental_adjust_ctx is not None
+                                else selected_full_history_invalidation
+                            ),
+                            **(
+                                {"overwrite_trade_dates": True}
+                                if overwrite_range else {}
+                            ),
+                            **(
+                                {"verified_short_trade_dates": short_day_evidence}
+                                if short_day_evidence else {}
+                            ),
+                        ),
+                        mgr, stock_code, period, "写入行情数据",
+                    )
+                saved = int(saved or 0)
+                if (
+                    incremental_adjust_ctx is not None
+                    and df_batch is not None
+                    and not df_batch.empty
+                ):
+                    new_raw_frames.append(df_batch.copy())
+                if saved > 0:
+                    total_saved += saved
+                    key = (stock_code, period)
+                    imported_totals[key] = imported_totals.get(key, 0) + saved
+                else:
+                    empty_ranges += 1
+                try:
+                    mgr.close_stock_connection(stock_code, skip_checkpoint=True)
+                except Exception:
+                    pass
+
+            # raw 先落库。之后再基于本地 raw 刷新复权列。
+            # 前复权的基准因子可随新除权日改变，因此一旦需要
+            # 刷新就重算用户所选整段，避免库内混用两套基准。
+            adjustment_updated = 0
+            adjustment_error = ""
+            if adjustment_needed and incremental_adjust_ctx is not None:
+                try:
+                    import pandas as _pd
+
+                    if not new_raw_frames:
+                        raise RuntimeError("没有可计算的新增 raw 数据")
+                    new_raw = _pd.concat(new_raw_frames, ignore_index=True)
+                    recent = incremental_adjust_ctx.get("factors")
+                    batch_use = bool(incremental_adjust_ctx.get("batch_use"))
+                    df_f = None
+                    df_b = None
+                    if do_front:
+                        if batch_use:
+                            df_f = _pd.DataFrame({"time": new_raw["time"].values})
+                            for field in ("open", "high", "low", "close"):
+                                df_f[f"{field}_front"] = _pd.to_numeric(
+                                    new_raw[field], errors="coerce"
+                                ).round(3)
+                        else:
+                            df_f = TushareImporter._apply_adj(new_raw, recent, mode="qfq")
+                    if do_back:
+                        # 后复权基准不是最近窗口的最早因子，必须沿用历史 back/raw 比例。
+                        df_b = self._back_adjusted_from_previous(
+                            mgr, stock_code, period,
+                            incremental_adjust_ctx["pre_date"], new_raw,
+                        )
+                    result = new_raw[["time"]].copy()
+                    cols = []
+                    for adjusted, suffix, enabled in (
+                        (df_f, "front", do_front),
+                        (df_b, "back", do_back),
+                    ):
+                        if not enabled or adjusted is None:
+                            continue
+                        for field in RAW_PRICE_COLUMNS:
+                            column = f"{field}_{suffix}"
+                            result[column] = adjusted[column].values
+                            cols.append(column)
+                    if cols:
+                        updated = self._run_lockable(
+                            lambda: mgr.update_kline_columns(result, stock_code, period, cols),
+                            mgr, stock_code, period, "更新新增行复权列",
+                        )
+                        adjustment_updated += int(updated or 0)
+                        results["adjustment_updated"] += int(updated or 0)
+                    adjustment_needed = False
+                except (_SkipLockedTask, _AbortImport):
+                    raise
+                except Exception as exc:
+                    self.log.emit(
+                        f"[提示] {stock_code} {period} 增量补复权失败，回退全历史刷新：{exc}"
+                    )
+                    adjustment_needed = True
+            if adjustment_needed:
+                try:
+                    adjustment_updated = self._refresh_adjustment_columns(
+                        importer,
+                        mgr,
+                        stock_code,
+                        period,
+                        start_date,
+                        end_date,
+                        do_front=do_front,
+                        do_back=do_back,
+                        factor_cache=factor_cache,
+                    )
+                    results["adjustment_updated"] += int(adjustment_updated or 0)
+                except (_SkipLockedTask, _AbortImport):
+                    raise
+                except Exception as exc:
+                    adjustment_error = str(exc)
+                    results["adjustment_failed"] += 1
+                    results["adjustment_errors"].append(
+                        f"{stock_code} {period}: {adjustment_error}"
+                    )
+                    self.log.emit(
+                        f"[{slot}/{total}] [复权待补] {stock_code} {period}: "
+                        f"{adjustment_error}；raw 行情已保留，"
+                        "受 raw 影响的复权列已在同一事务标记待补"
+                    )
+
+            # 导入结束后用同一套交易日/根数规则复核。
+            can_verify = any(
+                hasattr(mgr, method_name)
+                for method_name in (
+                    "get_existing_date_completeness",
+                    "get_existing_date_counts",
+                    "get_existing_dates_batch",
+                )
+            )
+            raw_unresolved = []
+            adjustment_unresolved = []
+            if can_verify:
+                verify_start, verify_end = start_date, end_date
+                if download_specs:
+                    try:
+                        verify_start = min(item[0] for item in download_specs)
+                        verify_end = max(item[1] for item in download_specs)
+                    except Exception:
+                        verify_start, verify_end = start_date, end_date
+                # 全历史复权刷新才需要全范围复核；正常新增一天只复核新增区间，
+                # 并把 raw/复权检查合并为一次只读扫描。
+                if (
+                    (do_front or do_back)
+                    and adjustment_updated > 0
+                    and incremental_adjust_ctx is None
+                ):
+                    verify_start, verify_end = start_date, end_date
+                combined_columns = list(dict.fromkeys(
+                    list(RAW_COMPLETENESS_COLUMNS)
+                    + list(required_price_columns(front=do_front, back=do_back))
+                ))
+                post_plan = self._run_lockable(
+                    lambda: self._get_incremental_plan(
+                        mgr,
+                        stock_code,
+                        period,
+                        verify_start,
+                        verify_end,
+                        required_columns=combined_columns,
+                    ),
+                    mgr, stock_code, period, "复核导入结果",
+                )
+                if post_plan is not None:
+                    raw_unresolved = list(post_plan.unresolved_dates)
+            if raw_unresolved or adjustment_unresolved:
+                unresolved_entry = {
+                    "stock": stock_code,
+                    "period": period,
+                    "raw_dates": raw_unresolved,
+                    "adjustment_dates": adjustment_unresolved,
+                }
+                results["unresolved"].append(unresolved_entry)
+                self.log.emit(
+                    f"[{slot}/{total}] [待核验] {stock_code} {period}: "
+                    f"raw {len(raw_unresolved)} 日，复权 {len(adjustment_unresolved)} 日"
+                )
+
+            results["total_records"] += total_saved
+            has_progress = bool(total_saved > 0 or adjustment_updated > 0)
+            has_unresolved = bool(raw_unresolved or adjustment_unresolved)
+            task_partial = bool(empty_ranges or has_unresolved or adjustment_error)
+            if empty_ranges:
+                results["no_data"] += int(empty_ranges)
+                results["errors"].append(
+                    f"{stock_code} {period}: {empty_ranges} 个请求区间返回空数据"
+                )
+
+            if has_progress:
+                results["success"] += 1
+                if task_partial:
+                    results["partial"] += 1
+                    if empty_ranges:
+                        results["failed"] += 1
+                    self.log.emit(
+                        f"[{slot}/{total}] [部分完成] {stock_code} {period}: "
+                        f"raw 写入 {total_saved} 条，复权更新 {adjustment_updated} 条{adj_note}"
+                    )
+                else:
+                    self.log.emit(
+                        f"[{slot}/{total}] [OK] {stock_code} {period}: "
+                        f"raw 写入 {total_saved} 条，复权更新 {adjustment_updated} 条{adj_note}"
+                    )
+            elif adjustment_error or empty_ranges or (download_specs and raw_unresolved):
+                results["failed"] += 1
+                results["partial"] += 1
+                message = (
+                    f"{stock_code} {period} 导入后仍未完整"
+                    + (f"：{adjustment_error}" if adjustment_error else "")
+                )
+                results["errors"].append(message)
+                self.log.emit(f"[{slot}/{total}] [未完成] {message}")
+            elif has_unresolved:
+                results["partial"] += 1
+            else:
+                # 理论上只会在并发任务已经补齐时到达这里。
+                results["up_to_date"] += 1
+        except _SkipLockedTask as skipped:
+            results["skipped"] += 1
+            results["lock_skipped"].append(skipped.info)
+            self.log.emit(
+                f"[{slot}/{total}] [跳过] {stock_code} {period} 因数据库文件被占用"
+            )
+        except _AbortImport:
+            self._stop_flag = True
+            self.log.emit("用户已停止")
+        except Exception as e:
+            results["failed"] += 1
+            results["errors"].append(f"{stock_code} {period}: {e}")
+            self.log.emit(f"[{slot}/{total}] [错误] {stock_code} {period}: {e}")
+            logger.debug(traceback.format_exc())
+        finally:
+            try:
+                mgr.close_stock_connection(stock_code, skip_checkpoint=True)
+            except Exception:
+                pass
+        return results, imported_totals
+
     def run(self):
         results: Dict[str, Any] = {
             "total": 0,
@@ -410,12 +1129,8 @@ class TushareImportThread(QThread):
             "metadata_refresh_skipped": False,
         }
         self.last_results = results
-        importer = TushareImporter(
-            token=self.token,
-            use_proxy=self.use_proxy,
-            proxy_url=self.proxy_url,
-            api_url=self.api_url,
-        )
+        limiter = _PerInterfaceRateLimiter(self.rate_limit_rpm)
+        importer = self._make_importer(limiter)
 
         # 验证连接
         self.status.emit("正在验证 token...")
@@ -432,10 +1147,6 @@ class TushareImportThread(QThread):
         # 使用传入的 manager，避免"Database is already open"锁冲突
         mgr = self.manager
         imported_totals: Dict[tuple, int] = {}
-        # 复权因子与周期、缺口区间无关。同一股票有多个周期/缺口时只请求一次，
-        # 但只保留当前股票，避免全市场导入时缓存持续增长。
-        factor_cache: Dict[str, Any] = {}
-        factor_cache_stock = None
         short_lock_enabled = False
         try:
             if hasattr(mgr, "enable_short_lock_write"):
@@ -454,6 +1165,10 @@ class TushareImportThread(QThread):
             latest_trade_date = None
             self.log.emit(f"[警告] 获取最新交易日失败: {e}，将使用设定的 end_date")
 
+        # 日线全市场更新优先用 trade_date 批量接口预取，随后逐股写本地库；
+        # 批量接口失败自动回退逐股，不影响原有路径。
+        self._prepare_batch_daily_cache(importer, latest_trade_date)
+
         try:
             benchmark_saved = self._ensure_benchmark_data(importer, mgr, latest_trade_date)
             if benchmark_saved > 0:
@@ -468,368 +1183,83 @@ class TushareImportThread(QThread):
         except _AbortImport:
             results["cancelled"] = True
 
-        # 构建任务列表：(stock, period_info)
-        tasks = [(s, p) for s in self.stock_list for p in self.periods]
-        total     = len(tasks)
-        completed = 0
+        # ===== 并发调度：不同股票分给多个线程同时下载/解析/写各自独立的 DuckDB =====
+        # 同一只股票的多个周期仍由同一个 worker 顺序处理（该股票库只有一个连接锁）；
+        # 每个工作线程用自己独立的 TushareImporter/requests.Session，避免共享 HTTP 会话。
+        work_items = []
+        slot_counter = 0
+        for stock_code in self.stock_list:
+            entries = []
+            for period_info in self.periods:
+                slot_counter += 1
+                entries.append((slot_counter, period_info))
+            if entries:
+                work_items.append((stock_code, entries))
+        total = slot_counter
         results["total"] = total
-
         self.progress.emit(0, total, 0, 0)
-        self.status.emit(f"开始下载，共 {total} 个任务...")
+        worker_count = max(1, min(int(getattr(self, "num_workers", 1) or 1), len(work_items) or 1))
+        self.log.emit(
+            f"[并发] 工作线程 {worker_count} 个，接口限速 {getattr(self, 'rate_limit_rpm', 450)} 次/分/接口；"
+            f"共 {total} 个任务（按股票分组，同股多周期顺序执行）"
+        )
+        self.status.emit(f"开始下载，共 {total} 个任务（{worker_count} 线程并发）...")
 
-        for stock_code, period_info in tasks:
-            if self._stop_flag:
-                self.log.emit("用户已停止")
-                break
+        state_lock = Lock()
+        progress_state = {"completed": 0}
 
-            period     = period_info["period"]
-            start_date = period_info["start_date"]
-            end_date   = period_info.get("end_date", "")
-            do_none    = period_info.get("adj_none",  True)
-            do_front   = period_info.get("adj_front", period_info.get("adj", False))
-            do_back    = period_info.get("adj_back",  False)
-            # 前复权以最新因子为基准，任何价格时间轴变化都可能影响整段。
-            # Tushare 后复权使用接口返回的全证券历史最早因子作为固定基准，
-            # 本地向前扩展不会改变旧行口径，只需失效实际变化的输入行。
-            selected_full_history_invalidation = FRONT_ADJUSTMENT_COLUMNS
-            if factor_cache_stock != stock_code:
-                factor_cache.clear()
-                factor_cache_stock = stock_code
+        def _merge_delta(delta, imported):
+            with state_lock:
+                for key, value in delta.items():
+                    if isinstance(value, list):
+                        results[key].extend(value)
+                    else:
+                        results[key] += value
+                for key, value in imported.items():
+                    imported_totals[key] = imported_totals.get(key, 0) + value
+                progress_state["completed"] += 1
+                completed_now = progress_state["completed"]
+                results["completed"] = completed_now
+                total_req, recent_req = limiter.stats()
+            self.progress.emit(completed_now, total, total_req, recent_req)
 
-            # 日线 end_date：若用户指定日期超过最新交易日（如填了未来日期）则截断，否则保留用户设定
-            if period == "1d" and latest_trade_date and end_date > latest_trade_date:
-                end_date = latest_trade_date
-
-            try:
-                # 先只以 raw OHLC 生成行情缺口。复权列单独规划，
-                # 不能因子失败就让已下载的 raw 行情无法落库。
-                raw_plan = None
-                adjustment_plan = None
-                if self.force_overwrite:
-                    plan_expected_dates, ignored_open = expected_trade_dates(
-                        start_date, end_date,
-                    )
-                    download_specs = (
-                        [(*full_range(period, start_date, end_date), True)]
-                        if plan_expected_dates else []
-                    )
-                    if ignored_open:
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [扫描] {stock_code} {period} "
-                            "尚未收盘/未来交易日不执行强制覆写"
-                        )
-                else:
-                    self.status.emit(f"[{completed + 1}/{total}] {stock_code} [{period}] 扫描缺失...")
-                    raw_plan = self._run_lockable(
-                        lambda: self._get_incremental_plan(
-                            mgr,
-                            stock_code,
-                            period,
-                            start_date,
-                            end_date,
-                            required_columns=RAW_COMPLETENESS_COLUMNS,
-                        ),
-                        mgr, stock_code, period, "扫描增量缺口",
-                    )
-                    if self._stop_flag:
-                        raise _AbortImport("任务已停止")
-                    download_specs = self._plan_download_specs(raw_plan, period)
-                    plan_expected_dates = raw_plan.expected_dates
-                    legacy_dates = tuple(getattr(raw_plan, "legacy_label_dates", ()) or ())
-                    if legacy_dates:
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [提示] {stock_code} {period} 有 "
-                            f"{len(legacy_dates)} 个交易日是按开始时间标注的旧分钟数据"
-                            f"（{legacy_dates[0]} ~ {legacy_dates[-1]}），本次不重新下载；"
-                            "如需统一为收盘时刻标注，请勾选「强制覆写已有数据」重新下载这段时间"
-                        )
-                    if do_front or do_back:
-                        adjustment_plan = self._run_lockable(
-                            lambda: self._get_incremental_plan(
-                                mgr,
-                                stock_code,
-                                period,
-                                start_date,
-                                end_date,
-                                required_columns=required_price_columns(
-                                    front=do_front,
-                                    back=do_back,
-                                ),
-                            ),
-                            mgr, stock_code, period, "扫描复权列缺口",
-                        )
-                    if self._stop_flag:
-                        raise _AbortImport("任务已停止")
-                    adjustment_needed = bool(
-                        adjustment_plan and adjustment_plan.needs_download
-                    )
-                    if not download_specs and not adjustment_needed:
-                        results["up_to_date"] += 1
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [最新] {stock_code} {period} "
-                            "raw 行情与所选复权列均完整"
-                        )
-                        continue
-                    partial_dates = set(raw_plan.partial_dates)
-                    if adjustment_plan:
-                        partial_dates.update(adjustment_plan.partial_dates)
-                    if partial_dates:
-                        preview = "、".join(sorted(partial_dates)[:5])
-                        suffix = "..." if len(partial_dates) > 5 else ""
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [扫描] {stock_code} {period} "
-                            f"发现 {len(partial_dates)} 个不完整交易日：{preview}{suffix}"
-                        )
-                    if len(download_specs) > 1:
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [扫描] {stock_code} {period} "
-                            f"raw 行情有 {len(download_specs)} 段缺口"
-                        )
-
-                adjustment_needed = bool(
-                    (do_front or do_back)
-                    and (
-                        download_specs
-                        or (adjustment_plan and adjustment_plan.needs_download)
-                    )
-                )
-                if self._stop_flag:
-                    raise _AbortImport("任务已停止")
-
+        def _run_stock_worker(worker_importer, q):
+            if worker_importer is None:
+                # 在工作线程内部创建，thread-local 才是本线程专属的 importer/session。
+                worker_importer = self._get_thread_importer(limiter)
+            while not self._stop_flag:
                 try:
-                    mgr.close_stock_connection(stock_code, skip_checkpoint=True)
-                except Exception:
-                    pass
-
-                self.status.emit(f"[{completed + 1}/{total}] {stock_code} [{period}]...")
-                adj_parts = [x for x, f in [("前复权", do_front), ("后复权", do_back)] if f]
-                adj_note  = f"（含{'/'.join(adj_parts)}）" if adj_parts else ""
-                total_saved = 0
-                empty_ranges = 0
-                for r_start, r_end, overwrite_range in download_specs:
+                    stock_code, entries = q.get_nowait()
+                except queue.Empty:
+                    break
+                factor_cache = {}
+                for slot, period_info in entries:
                     if self._stop_flag:
-                        raise _AbortImport("任务已停止")
-                    df_batch = self._download_raw_frame(
-                        importer, stock_code, period, r_start, r_end,
+                        break
+                    delta, imported = self._process_one_period(
+                        worker_importer, mgr, stock_code, period_info,
+                        latest_trade_date, slot, total, factor_cache,
                     )
-                    if df_batch is None or df_batch.empty:
-                        saved = 0
-                    else:
-                        short_day_evidence = {}
-                        if overwrite_range:
-                            range_start8 = normalize_date8(r_start)
-                            range_end8 = normalize_date8(r_end)
-                            # 分钟帧缺根时用同区间日线成交量核对停牌，停牌日不再
-                            # 让 --force 整日覆写被拒绝。
-                            short_day_evidence = validate_overwrite_frame_with_daily_evidence(
-                                df_batch,
-                                period,
-                                [
-                                    date8 for date8 in plan_expected_dates
-                                    if range_start8 <= date8 <= range_end8
-                                ],
-                                fetch_daily=(
-                                    lambda s=r_start, e=r_end: self._download_raw_frame(
-                                        importer, stock_code, "1d", s, e,
-                                    )
-                                ),
-                            )
-                        # 重试仅重复写库，不重复消耗 Tushare API 请求。
-                        saved = self._run_lockable(
-                            lambda frame=df_batch: mgr.save_kline_data(
-                                df=frame,
-                                stock_code=stock_code,
-                                period=period,
-                                dividend_type="none",
-                                skip_metadata=True,
-                                overwrite=overwrite_range,
-                                merge_missing=not overwrite_range,
-                                invalidate_adjustment_columns=ADJUSTMENT_COLUMNS,
-                                invalidate_adjustment_columns_full_history=(
-                                    selected_full_history_invalidation
-                                ),
-                                **(
-                                    {"overwrite_trade_dates": True}
-                                    if overwrite_range else {}
-                                ),
-                                **(
-                                    {"verified_short_trade_dates": short_day_evidence}
-                                    if short_day_evidence else {}
-                                ),
-                            ),
-                            mgr, stock_code, period, "写入行情数据",
-                        )
-                    saved = int(saved or 0)
-                    if saved > 0:
-                        total_saved += saved
-                        key = (stock_code, period)
-                        imported_totals[key] = imported_totals.get(key, 0) + saved
-                    else:
-                        empty_ranges += 1
-                    try:
-                        mgr.close_stock_connection(stock_code, skip_checkpoint=True)
-                    except Exception:
-                        pass
+                    _merge_delta(delta, imported)
 
-                # raw 先落库。之后再基于本地 raw 刷新复权列。
-                # 前复权的基准因子可随新除权日改变，因此一旦需要
-                # 刷新就重算用户所选整段，避免库内混用两套基准。
-                adjustment_updated = 0
-                adjustment_error = ""
-                if adjustment_needed:
-                    try:
-                        adjustment_updated = self._refresh_adjustment_columns(
-                            importer,
-                            mgr,
-                            stock_code,
-                            period,
-                            start_date,
-                            end_date,
-                            do_front=do_front,
-                            do_back=do_back,
-                            factor_cache=factor_cache,
-                        )
-                        results["adjustment_updated"] += int(adjustment_updated or 0)
-                    except (_SkipLockedTask, _AbortImport):
-                        raise
-                    except Exception as exc:
-                        adjustment_error = str(exc)
-                        results["adjustment_failed"] += 1
-                        results["adjustment_errors"].append(
-                            f"{stock_code} {period}: {adjustment_error}"
-                        )
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [复权待补] {stock_code} {period}: "
-                            f"{adjustment_error}；raw 行情已保留，"
-                            "受 raw 影响的复权列已在同一事务标记待补"
-                        )
-
-                # 导入结束后用同一套交易日/根数规则复核。
-                can_verify = any(
-                    hasattr(mgr, method_name)
-                    for method_name in (
-                        "get_existing_date_completeness",
-                        "get_existing_date_counts",
-                        "get_existing_dates_batch",
-                    )
+        q = queue.Queue()
+        for item in work_items:
+            q.put(item)
+        if worker_count <= 1 or len(work_items) <= 1:
+            # 单线程时在主线程直接跑，保持原有调用栈/测试替身兼容
+            _run_stock_worker(importer, q)
+        else:
+            worker_threads = []
+            for i in range(worker_count):
+                t = threading.Thread(
+                    target=_run_stock_worker, args=(None, q),
+                    name=f"khTushareWorker-{i + 1}", daemon=True,
                 )
-                post_raw_plan = None
-                post_adjustment_plan = None
-                if can_verify:
-                    post_raw_plan = self._run_lockable(
-                        lambda: self._get_incremental_plan(
-                            mgr,
-                            stock_code,
-                            period,
-                            start_date,
-                            end_date,
-                            required_columns=RAW_COMPLETENESS_COLUMNS,
-                        ),
-                        mgr, stock_code, period, "复核 raw 行情",
-                    )
-                    if do_front or do_back:
-                        post_adjustment_plan = self._run_lockable(
-                            lambda: self._get_incremental_plan(
-                                mgr,
-                                stock_code,
-                                period,
-                                start_date,
-                                end_date,
-                                required_columns=required_price_columns(
-                                    front=do_front,
-                                    back=do_back,
-                                ),
-                            ),
-                            mgr, stock_code, period, "复核复权列",
-                        )
-
-                raw_unresolved = (
-                    list(post_raw_plan.unresolved_dates)
-                    if post_raw_plan is not None else []
-                )
-                adjustment_unresolved = (
-                    list(post_adjustment_plan.unresolved_dates)
-                    if post_adjustment_plan is not None else []
-                )
-                if raw_unresolved or adjustment_unresolved:
-                    unresolved_entry = {
-                        "stock": stock_code,
-                        "period": period,
-                        "raw_dates": raw_unresolved,
-                        "adjustment_dates": adjustment_unresolved,
-                    }
-                    results["unresolved"].append(unresolved_entry)
-                    self.log.emit(
-                        f"[{completed + 1}/{total}] [待核验] {stock_code} {period}: "
-                        f"raw {len(raw_unresolved)} 日，复权 {len(adjustment_unresolved)} 日"
-                    )
-
-                results["total_records"] += total_saved
-                has_progress = bool(total_saved > 0 or adjustment_updated > 0)
-                has_unresolved = bool(raw_unresolved or adjustment_unresolved)
-                task_partial = bool(empty_ranges or has_unresolved or adjustment_error)
-                if empty_ranges:
-                    results["no_data"] += int(empty_ranges)
-                    results["errors"].append(
-                        f"{stock_code} {period}: {empty_ranges} 个请求区间返回空数据"
-                    )
-
-                if has_progress:
-                    results["success"] += 1
-                    if task_partial:
-                        results["partial"] += 1
-                        if empty_ranges:
-                            results["failed"] += 1
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [部分完成] {stock_code} {period}: "
-                            f"raw 写入 {total_saved} 条，复权更新 {adjustment_updated} 条{adj_note}"
-                        )
-                    else:
-                        self.log.emit(
-                            f"[{completed + 1}/{total}] [OK] {stock_code} {period}: "
-                            f"raw 写入 {total_saved} 条，复权更新 {adjustment_updated} 条{adj_note}"
-                        )
-                elif adjustment_error or empty_ranges or (download_specs and raw_unresolved):
-                    results["failed"] += 1
-                    results["partial"] += 1
-                    message = (
-                        f"{stock_code} {period} 导入后仍未完整"
-                        + (f"：{adjustment_error}" if adjustment_error else "")
-                    )
-                    results["errors"].append(message)
-                    self.log.emit(f"[{completed + 1}/{total}] [未完成] {message}")
-                elif has_unresolved:
-                    results["partial"] += 1
-                else:
-                    # 理论上只会在并发任务已经补齐时到达这里。
-                    results["up_to_date"] += 1
-            except _SkipLockedTask as skipped:
-                results["skipped"] += 1
-                results["lock_skipped"].append(skipped.info)
-                self.log.emit(
-                    f"[{completed + 1}/{total}] [跳过] {stock_code} {period} 因数据库文件被占用"
-                )
-            except _AbortImport:
-                self._stop_flag = True
-                self.log.emit("用户已停止")
-            except Exception as e:
-                results["failed"] += 1
-                results["errors"].append(f"{stock_code} {period}: {e}")
-                self.log.emit(f"[{completed + 1}/{total}] [错误] {stock_code} {period}: {e}")
-                logger.debug(traceback.format_exc())
-            finally:
-                try:
-                    mgr.close_stock_connection(stock_code, skip_checkpoint=True)
-                except Exception:
-                    pass
-                completed += 1
-                results["completed"] = completed
-                self.progress.emit(
-                    completed, total, importer.request_count, len(importer.request_times)
-                )
-
-            if self._stop_flag:
-                break
+                worker_threads.append(t)
+                t.start()
+            for t in worker_threads:
+                t.join()
+        results["completed"] = progress_state["completed"]
 
         # 数据已经写入各股票库；在收尾阶段短暂刷新 metadata.db。
         if imported_totals:
@@ -1013,20 +1443,34 @@ class TushareImportThread(QThread):
             if df_factor is None or df_factor.empty:
                 raise RuntimeError(f"{stock_code} 复权因子为空，无法刷新所选复权列")
 
-            if do_front and do_back:
-                df_front, df_back = TushareImporter._apply_both_adj(
-                    df_raw, df_factor,
-                )
-            elif do_front:
-                df_front = TushareImporter._apply_adj(
-                    df_raw, df_factor, mode="qfq",
-                )
-                df_back = None
-            else:
-                df_front = None
-                df_back = TushareImporter._apply_adj(
-                    df_raw, df_factor, mode="hfq",
-                )
+            def _compute(raw_frame):
+                if do_front and do_back:
+                    return TushareImporter._apply_both_adj(raw_frame, df_factor)
+                if do_front:
+                    return TushareImporter._apply_adj(raw_frame, df_factor, mode="qfq"), None
+                return None, TushareImporter._apply_adj(raw_frame, df_factor, mode="hfq")
+
+            try:
+                df_front, df_back = _compute(df_raw)
+            except Exception as first_exc:
+                # 本地 raw 可能比 Tushare 因子历史更早（例如旧库保留 2000 年
+                # 数据而 Tushare 因子从较晚日期开始）。不要因此让整任务失败或
+                # 反复全历史重试；回退为只计算用户本次选择的日期范围。
+                import pandas as _pd
+                try:
+                    start8 = normalize_date8(start_date)
+                    end8 = normalize_date8(end_date)
+                    start_dt = datetime.strptime(start8, "%Y%m%d")
+                    end_dt = datetime.strptime(end8, "%Y%m%d") + timedelta(days=1)
+                    times = _pd.to_datetime(df_raw["time"], errors="coerce")
+                    filtered = df_raw[(times >= start_dt) & (times < end_dt)].copy()
+                    if filtered.empty or len(filtered) >= len(df_raw):
+                        raise first_exc
+                    df_front, df_back = _compute(filtered)
+                    df_raw = filtered
+                    result = df_raw[["time"]].copy()
+                except Exception:
+                    raise first_exc
 
             for adjusted, suffix, enabled, label in (
                 (df_front, "front", do_front, "前复权"),
@@ -1294,7 +1738,7 @@ class TushareImportThread(QThread):
                 cursor += timedelta(days=1)
 
         return build_incremental_plan(
-            planning_manager,
+            _NoWritePlanManager(planning_manager),
             stock_code,
             period,
             start_date,

@@ -13,7 +13,8 @@ def split_security_code(stock_code: str) -> tuple[str, str]:
         left, right = raw.split(".", 1)
         if left in {"SH", "SZ", "BJ"}:
             return right, left
-        if right in {"SH", "SZ", "BJ"}:
+        # CSI 为中证/国证等跨市场指数在 Tushare 的后缀（如 000985.CSI、930050.CSI）。
+        if right in {"SH", "SZ", "BJ", "CSI"}:
             return left, right
     return raw, ""
 

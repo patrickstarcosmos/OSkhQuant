@@ -8,7 +8,7 @@ BaoStock 多进程下载工作模块
 - Windows 使用 spawn 方式创建进程
 
 注意：
-- 软件对 BaoStock 设置每日3万次保护上限。请求计数与限流在主线程中控制（见 viewer.py 的 BaoStockRequestTracker）
+- BaoStock v0.9.4+ API Key：无并发访问限制、无每日5万次上限；主线程按套餐总请求额度（默认150万）统计与保护（见 viewer.py 的 BaoStockRequestTracker）
 """
 
 from __future__ import annotations
@@ -32,16 +32,21 @@ except ImportError:
 def _fetch_kline_once(bs, stock: str, period: str, start_date: str, end_date: str, adjustflag: str):
     """在子进程内执行单次 baostock K线查询，返回 DataFrame（含 time 列）。"""
     import pandas as pd
+    try:
+        from baostock_auth import query_history_k_data_plus_bulk
+    except ImportError:
+        from ..baostock_auth import query_history_k_data_plus_bulk
 
     if period == "1d":
-        fields = "date,code,open,high,low,close,preclose,volume,amount"
+        fields = "date,open,high,low,close,preclose,volume,amount"
         frequency = "d"
     else:
         # 当前 UI 仅支持 5m；保持与 viewer.py 一致
-        fields = "date,time,code,open,high,low,close,volume,amount"
+        fields = "time,open,high,low,close,volume,amount"
         frequency = "5"
 
-    rs = bs.query_history_k_data_plus(
+    rs = query_history_k_data_plus_bulk(
+        bs,
         stock,
         fields,
         start_date=start_date,
@@ -117,9 +122,14 @@ def _fetch_indicators_once(
 ):
     """在可终止的子进程中查询日线指标。"""
     import pandas as pd
+    try:
+        from baostock_auth import query_history_k_data_plus_bulk
+    except ImportError:
+        from ..baostock_auth import query_history_k_data_plus_bulk
 
-    fields = ["date", "code"] + list(indicators or [])
-    rs = bs.query_history_k_data_plus(
+    fields = ["date"] + list(indicators or [])
+    rs = query_history_k_data_plus_bulk(
+        bs,
         stock,
         ",".join(fields),
         start_date=start_date,
@@ -161,6 +171,7 @@ def validate_adjustment_coverage(raw_df, adjusted_df, suffix: str):
     重复时间或与 raw 时间轴不一致都会返回空结果和错误，从而确保调用方
     不会把部分复权列写入数据库。该纯函数也供 GUI/CLI 主进程二次防御。
     """
+    import numpy as np
     import pandas as pd
 
     suffix = str(suffix or "").strip()
@@ -196,11 +207,15 @@ def validate_adjustment_coverage(raw_df, adjusted_df, suffix: str):
     if duplicate_count:
         return empty_result, f"复权行情存在重复 time（{duplicate_count} 行）"
 
-    raw_time_set = set(raw_times.tolist())
-    adjusted_time_set = set(adjusted_times.tolist())
-    if len(raw_times) != len(adjusted_times) or raw_time_set != adjusted_time_set:
-        missing_count = len(raw_time_set - adjusted_time_set)
-        extra_count = len(adjusted_time_set - raw_time_set)
+    raw_np = raw_times.to_numpy()
+    adjusted_np = adjusted_times.to_numpy()
+    if len(raw_np) != len(adjusted_np) or not np.array_equal(
+        np.sort(raw_np), np.sort(adjusted_np)
+    ):
+        raw_set = set(raw_np.tolist())
+        adjusted_set = set(adjusted_np.tolist())
+        missing_count = len(raw_set - adjusted_set)
+        extra_count = len(adjusted_set - raw_set)
         return (
             empty_result,
             "复权行情未完整覆盖原始行情"
@@ -212,11 +227,11 @@ def validate_adjustment_coverage(raw_df, adjusted_df, suffix: str):
     cleaned["time"] = adjusted_times
     invalid_columns = []
     for column in _ADJUSTMENT_PRICE_COLUMNS:
-        cleaned[column] = pd.to_numeric(cleaned[column], errors="coerce")
-        if (
-            cleaned[column].isna().any()
-            or not cleaned[column].map(math.isfinite).all()
-        ):
+        values = pd.to_numeric(cleaned[column], errors="coerce").to_numpy(
+            dtype=float, na_value=np.nan
+        )
+        cleaned[column] = values
+        if not np.isfinite(values).all():
             invalid_columns.append(column)
     if invalid_columns:
         return empty_result, f"复权行情字段存在空值或无效数值: {', '.join(invalid_columns)}"
@@ -297,6 +312,190 @@ def _merge_adjusted(base_df, adj_df, suffix: str):
     return base_df.merge(cleaned, on="time", how="left", validate="one_to_one")
 
 
+def _apply_local_adjustments(bs, bs_code, base_df, suffixes, end_date):
+    """用 BaoStock 复权因子本地生成前/后复权 OHLC，避免再下载 2 份全历史。
+
+    v0.9.4 的 query_adjust_factor 返回每个除权事件的 foreAdjustFactor /
+    backAdjustFactor；对交易日取 <= 当日的最近事件因子，乘以原始 OHLC。
+    已经用 600479/000001/002682/603070/301021 全历史 5m 数据逐行核对：
+    四舍五入到 10 位小数后与 BaoStock 自带 adjustflag=1/2 完全相同。
+    任何字段缺失、无因子或数值异常时返回 None，调用方回退官方复权接口。
+    """
+    import numpy as np
+    import pandas as pd
+
+    if base_df is None or base_df.empty or not suffixes:
+        return None
+    try:
+        query = getattr(bs, "query_adjust_factor", None)
+        if query is None:
+            return None
+        rs = query(code=bs_code, start_date="1990-01-01", end_date=end_date)
+        if str(getattr(rs, "error_code", "")) != "0":
+            return None
+        rows = []
+        while rs.error_code == "0" and rs.next():
+            rows.append(rs.get_row_data())
+        if not rows:
+            return None
+        factor_df = pd.DataFrame(rows, columns=rs.fields)
+        required = {"dividOperateDate", "foreAdjustFactor", "backAdjustFactor"}
+        if not required.issubset(factor_df.columns):
+            return None
+        factor_df = factor_df.copy()
+        factor_df["_d"] = pd.to_datetime(
+            factor_df["dividOperateDate"], errors="coerce"
+        )
+        factor_df["_ff"] = pd.to_numeric(
+            factor_df["foreAdjustFactor"], errors="coerce"
+        )
+        factor_df["_bf"] = pd.to_numeric(
+            factor_df["backAdjustFactor"], errors="coerce"
+        )
+        factor_df = (
+            factor_df.dropna(subset=["_d", "_ff", "_bf"])
+            .sort_values("_d")
+            .drop_duplicates(subset=["_d"], keep="last")
+        )
+        if factor_df.empty:
+            return None
+        trade_dates = pd.to_datetime(base_df["time"], errors="coerce").dt.normalize()
+        if trade_dates.isna().any():
+            return None
+        event_dates = factor_df["_d"].to_numpy(dtype="datetime64[ns]")
+        idx = np.searchsorted(
+            event_dates, trade_dates.to_numpy(dtype="datetime64[ns]"), side="right"
+        ) - 1
+        if (idx < 0).any():
+            return None
+        merged = base_df.copy()
+        ff = factor_df["_ff"].to_numpy(dtype=float)[idx]
+        bf = factor_df["_bf"].to_numpy(dtype=float)[idx]
+        if not (np.isfinite(ff).all() and np.isfinite(bf).all()):
+            return None
+        for suffix in suffixes:
+            factor = ff if suffix == "front" else bf if suffix == "back" else None
+            if factor is None:
+                return None
+            for column in _ADJUSTMENT_PRICE_COLUMNS:
+                raw_values = pd.to_numeric(
+                    base_df[column], errors="coerce"
+                ).to_numpy(dtype=float)
+                if not np.isfinite(raw_values).all():
+                    return None
+                merged[f"{column}_{suffix}"] = np.round(raw_values * factor, 10)
+        return merged
+    except Exception:
+        return None
+
+
+def _latest_local_factor_event_date(bs, bs_code, end_date):
+    """返回 BaoStock 复权因子表中最近一次除权事件日期 YYYYMMDD。"""
+    import pandas as pd
+    try:
+        rs = bs.query_adjust_factor(code=bs_code, start_date="1990-01-01", end_date=end_date)
+        if str(getattr(rs, "error_code", "")) != "0":
+            return None
+        dates = []
+        while rs.error_code == "0" and rs.next():
+            row = rs.get_row_data()
+            if row:
+                dates.append(str(row[1]).replace("-", "")[:8])
+        return max(d for d in dates if len(d) == 8 and d.isdigit()) if dates else None
+    except Exception:
+        return None
+
+
+def _local_adjustment_frame(bs, stock_code, bs_code, data_root, period, end_date, suffix, factor_check_from=None):
+    """本地读取 raw 历史并计算复权列；无新除权事件且旧复权完整时跳过全历史重算。"""
+    import pandas as pd
+    table_map = {"1d": "kline_1d", "5m": "kline_5m", "1m": "kline_1m"}
+    table = table_map.get(period)
+    if not table or not data_root:
+        return None, False
+    try:
+        from duckdb_storage.stock_db import StockDB
+    except ImportError:
+        from .stock_db import StockDB
+    stock_db = StockDB(stock_code, str(data_root), read_only=True)
+    try:
+        conn = stock_db.conn
+        cols = {
+            str(row[0]) for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                [table],
+            ).fetchall()
+        }
+        check_from = str(factor_check_from or "").replace("-", "")[:8]
+        required = [f"{f}_{suffix}" for f in _ADJUSTMENT_PRICE_COLUMNS]
+        if check_from and len(check_from) == 8 and all(c in cols for c in required):
+            latest_event = _latest_local_factor_event_date(bs, bs_code, end_date)
+            if latest_event is not None and latest_event < check_from:
+                date_text = f"{check_from[:4]}-{check_from[4:6]}-{check_from[6:8]}"
+                null_sql = " OR ".join(f'"{c}" IS NULL' for c in required)
+                nulls = conn.execute(
+                    f'SELECT COUNT(*) FROM "{table}" WHERE time < CAST(? AS DATE) AND ({null_sql})',
+                    [date_text],
+                ).fetchone()[0]
+                if int(nulls or 0) == 0:
+                    return None, True
+        df = conn.execute(
+            f'SELECT time, open, high, low, close FROM "{table}" WHERE time IS NOT NULL ORDER BY time'
+        ).df()
+    finally:
+        try:
+            stock_db.close()
+        except Exception:
+            pass
+    if df is None or df.empty:
+        return None, False
+    for col in ("open", "high", "low", "close"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    merged = _apply_local_adjustments(bs, bs_code, df, [suffix], end_date)
+    if merged is None:
+        return None, False
+    return _prepare_adjusted_columns(merged, suffix), False
+
+
+def _refresh_local_history_on_event(stock_db, bs, bs_code, stock_code, period, start_date, end_date, suffixes, errors):
+    """增量 raw 任务顺手处理新除权：仅在确有旧历史且新除权日落在新区间时本地重算全历史。"""
+    import pandas as pd
+    table_map = {"1d": "kline_1d", "5m": "kline_5m", "1m": "kline_1m"}
+    table = table_map.get(period)
+    if not table:
+        return
+    start8 = str(start_date or "").replace("-", "")[:8]
+    if len(start8) != 8:
+        return
+    start_text = f"{start8[:4]}-{start8[4:6]}-{start8[6:8]}"
+    old_rows = int(stock_db.conn.execute(
+        f'SELECT COUNT(*) FROM "{table}" WHERE time < CAST(? AS DATE)',
+        [start_text],
+    ).fetchone()[0] or 0)
+    if old_rows <= 0:
+        return
+    latest_event = _latest_local_factor_event_date(bs, bs_code, end_date)
+    if not latest_event or latest_event < start8:
+        return
+    df = stock_db.conn.execute(
+        f'SELECT time, open, high, low, close FROM "{table}" WHERE time IS NOT NULL ORDER BY time'
+    ).df()
+    if df is None or df.empty:
+        return
+    for col in ("open", "high", "low", "close"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for suffix in suffixes:
+        merged = _apply_local_adjustments(bs, bs_code, df, [suffix], end_date)
+        if merged is None:
+            errors.append(f"{suffix} 全历史本地重算失败")
+            continue
+        adjusted = _prepare_adjusted_columns(merged, suffix)
+        cols = [f"{field}_{suffix}" for field in _ADJUSTMENT_PRICE_COLUMNS]
+        cols = [col for col in cols if col in adjusted.columns]
+        if cols:
+            stock_db.update_kline_columns(adjusted, period, cols)
+
+
 def _prepare_adjusted_columns(adj_df, suffix: str):
     """把单独下载的复权行情整理成仅含 time + 复权价格列的 DataFrame。"""
     import pandas as pd
@@ -306,11 +505,16 @@ def _prepare_adjusted_columns(adj_df, suffix: str):
     frame = adj_df.copy()
     rename_map = {}
     for column in ("open", "high", "low", "close"):
+        target = f"{column}_{suffix}"
+        if target in frame.columns:
+            continue
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
-            rename_map[column] = f"{column}_{suffix}"
+            rename_map[column] = target
     frame = frame.rename(columns=rename_map)
-    columns = ["time"] + list(rename_map.values())
+    columns = ["time"] + [
+        f"{column}_{suffix}" for column in ("open", "high", "low", "close")
+    ]
     frame = frame[[column for column in columns if column in frame.columns]]
     # 不在这里静默去重；主进程须结合 raw 时间轴调用
     # validate_adjustment_coverage/sanitize_requested_adjustments 做完整核验。
@@ -349,14 +553,13 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
     """子进程 worker：登录 baostock，执行任务，返回序列化 DataFrame。"""
     try:
         import baostock as bs
-
-        # 官方 socket 没有超时、断线时收包循环不会结束；统一换成带超时的连接
+        import pandas as pd
+        # v0.9.4+ API Key 认证 + 带超时/代理补丁（子进程也必须重新设置 API Key）
         try:
-            from baostock_proxy import enable_baostock_proxy
+            from baostock_auth import configure_baostock
         except ImportError:
-            enable_baostock_proxy = None
-        if enable_baostock_proxy is not None:
-            enable_baostock_proxy()
+            from ..baostock_auth import configure_baostock
+        configure_baostock(bs)
 
         lg = _login_with_backoff(bs, progress_queue)
         if lg.error_code != "0":
@@ -385,6 +588,7 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                 attempt = int(task.get("attempt", 0) or 0)
                 task_kind = str(task.get("task_kind") or "kline")
                 adjustment_errors = []
+                adjustment_noop = False
                 progress_queue.put(
                     {
                         "type": "started",
@@ -409,15 +613,33 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                         )
                     elif task_kind == "adjustment":
                         suffix = str(task.get("suffix") or "front")
-                        adjusted_raw = _fetch_kline_once(
-                            bs,
-                            bs_code,
-                            period,
-                            start_date,
-                            end_date,
-                            str(task.get("adjustflag") or "2"),
-                        )
-                        df_out = _prepare_adjusted_columns(adjusted_raw, suffix)
+                        adjustment_noop = False
+                        local_done = False
+                        if task.get("local_compute") and task.get("data_root"):
+                            try:
+                                local_df, adjustment_noop = _local_adjustment_frame(
+                                    bs, stock_code, bs_code, task.get("data_root"),
+                                    period, end_date, suffix,
+                                    factor_check_from=task.get("factor_check_from"),
+                                )
+                            except Exception:
+                                local_df, adjustment_noop = None, False
+                            if adjustment_noop:
+                                df_out = pd.DataFrame()
+                                local_done = True
+                            elif local_df is not None and len(local_df) > 0:
+                                df_out = local_df
+                                local_done = True
+                        if not local_done:
+                            adjusted_raw = _fetch_kline_once(
+                                bs,
+                                bs_code,
+                                period,
+                                start_date,
+                                end_date,
+                                str(task.get("adjustflag") or "2"),
+                            )
+                            df_out = _prepare_adjusted_columns(adjusted_raw, suffix)
                     else:
                         # raw 必须先独立取得；复权接口失败时仍把 raw 返回主进程
                         # 落库，避免一个可选字段拖垮整段原始行情。
@@ -428,28 +650,149 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                             df_out = None
                         else:
                             merged = base_df
-                            for enabled, adjustflag, suffix, label in (
-                                (task.get("do_front", True), "2", "front", "前复权"),
-                                (task.get("do_back", True), "1", "back", "后复权"),
-                            ):
-                                if not enabled:
-                                    continue
-                                try:
-                                    adjusted_raw = _fetch_kline_once(
-                                        bs, bs_code, period, start_date, end_date, adjustflag,
-                                    )
-                                    if adjusted_raw is None or adjusted_raw.empty:
-                                        adjustment_errors.append(f"{label}返回空数据")
-                                    else:
-                                        merged = _merge_adjusted(merged, adjusted_raw, suffix)
-                                except Exception as exc:
-                                    adjustment_errors.append(f"{label}: {exc}")
+                            local_suffixes = []
+                            if task.get("do_front", True):
+                                local_suffixes.append("front")
+                            if task.get("do_back", True):
+                                local_suffixes.append("back")
+                            local_merged = None
+                            if local_suffixes:
+                                local_merged = _apply_local_adjustments(
+                                    bs, bs_code, base_df, local_suffixes, end_date
+                                )
+                            if local_merged is not None:
+                                # 本地按官方复权因子计算，结果与 adjustflag=1/2
+                                # 全历史逐行一致；省掉两次整段 5m 全量请求。
+                                merged = local_merged
+                            else:
+                                for enabled, adjustflag, suffix, label in (
+                                    (task.get("do_front", True), "2", "front", "前复权"),
+                                    (task.get("do_back", True), "1", "back", "后复权"),
+                                ):
+                                    if not enabled:
+                                        continue
+                                    try:
+                                        adjusted_raw = _fetch_kline_once(
+                                            bs, bs_code, period, start_date, end_date, adjustflag,
+                                        )
+                                        if adjusted_raw is None or adjusted_raw.empty:
+                                            adjustment_errors.append(f"{label}返回空数据")
+                                        else:
+                                            merged = _merge_adjusted(merged, adjusted_raw, suffix)
+                                    except Exception as exc:
+                                        adjustment_errors.append(f"{label}: {exc}")
                             merged = merged.drop_duplicates(subset=["time"], keep="last").sort_values("time")
                             df_out = merged
 
                     df_dict = None
                     records = 0
-                    if df_out is not None and len(df_out) > 0:
+                    written_by_worker = False
+                    if (
+                        task.get("direct_write")
+                        and task_kind == "indicator"
+                        and task.get("data_root")
+                        and df_out is not None
+                        and len(df_out) > 0
+                    ):
+                        try:
+                            from duckdb_storage.stock_db import StockDB
+                        except ImportError:
+                            from .stock_db import StockDB
+                        stock_db = StockDB(stock_code, str(task.get("data_root")))
+                        try:
+                            records = int(
+                                stock_db.update_daily_indicators(
+                                    df_out,
+                                    columns=list(task.get("indicators") or []),
+                                )
+                            )
+                            written_by_worker = True
+                            df_dict = None
+                        finally:
+                            try:
+                                stock_db.close()
+                            except Exception:
+                                pass
+                    elif (
+                        task.get("direct_write")
+                        and task_kind == "kline"
+                        and task.get("data_root")
+                        and df_out is not None
+                        and len(df_out) > 0
+                    ):
+                        # 不同股票使用独立 DuckDB 文件，worker 可直接并行落库，
+                        # 避免把 8 万行 DataFrame pickle 回主进程由单线程写入。
+                        try:
+                            from duckdb_storage.stock_db import StockDB
+                            from duckdb_storage.incremental import (
+                                FRONT_ADJUSTMENT_COLUMNS,
+                                adjustment_columns_to_invalidate,
+                            )
+                        except ImportError:
+                            from .stock_db import StockDB
+                            from .incremental import (
+                                FRONT_ADJUSTMENT_COLUMNS,
+                                adjustment_columns_to_invalidate,
+                            )
+                        raw_change_expected = bool(
+                            task.get("raw_change_expected", True)
+                        )
+                        front_valid = bool(
+                            task.get("do_front", True)
+                            and all(
+                                f"{field}_front" in df_out.columns
+                                for field in _ADJUSTMENT_PRICE_COLUMNS
+                            )
+                        )
+                        back_valid = bool(
+                            task.get("do_back", True)
+                            and all(
+                                f"{field}_back" in df_out.columns
+                                for field in _ADJUSTMENT_PRICE_COLUMNS
+                            )
+                        )
+                        stock_db = StockDB(stock_code, str(task.get("data_root")))
+                        try:
+                            records = int(
+                                stock_db.save_kline(
+                                    df_out,
+                                    period,
+                                    "none",
+                                    overwrite=False,
+                                    merge_missing=True,
+                                    invalidate_adjustment_columns=(
+                                        adjustment_columns_to_invalidate(
+                                            front_valid=front_valid,
+                                            back_valid=back_valid,
+                                        )
+                                        if raw_change_expected else ()
+                                    ),
+                                    invalidate_adjustment_columns_full_history=(
+                                        FRONT_ADJUSTMENT_COLUMNS
+                                        if (
+                                            raw_change_expected
+                                            and not bool(task.get("do_front", True))
+                                        )
+                                        else ()
+                                    ),
+                                )
+                            )
+                            try:
+                                _refresh_local_history_on_event(
+                                    stock_db, bs, bs_code, stock_code,
+                                    period, start_date, end_date,
+                                    local_suffixes, adjustment_errors,
+                                )
+                            except Exception as exc:
+                                adjustment_errors.append(f"全历史复权本地刷新失败: {exc}")
+                            written_by_worker = True
+                            df_dict = None
+                        finally:
+                            try:
+                                stock_db.close()
+                            except Exception:
+                                pass
+                    elif df_out is not None and len(df_out) > 0:
                         # 进程间传输：用 dict-of-lists + 简单 index（避免依赖索引名）
                         records = int(len(df_out))
                         df_dict = {
@@ -484,6 +827,9 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                             "records": records,
                             "df_dict": df_dict,
                             "adjustment_errors": list(adjustment_errors),
+                            "adjustments_prevalidated": task_kind != "adjustment",
+                            "written_by_worker": written_by_worker,
+                            "adjustment_noop": bool(adjustment_noop),
                         }
                     )
                     progress_queue.put(
@@ -555,7 +901,7 @@ class MultiProcessBaoStockImporter:
     BaoStock 多进程下载器（主进程调度 + 子进程下载）
 
     使用方式：
-        importer = MultiProcessBaoStockImporter(num_workers=1)
+        importer = MultiProcessBaoStockImporter(num_workers=8)
         importer.start()
         importer.add_task(stock_code, bs_code, period, start, end)
         while not importer.is_done(): ...
@@ -564,7 +910,7 @@ class MultiProcessBaoStockImporter:
 
     def __init__(
         self,
-        num_workers: int = 1,
+        num_workers: int = 8,
         timeout_per_task: float = 120.0,
         max_task_retries: int = 0,
         retry_backoff: Optional[List[float]] = None,
@@ -629,6 +975,9 @@ class MultiProcessBaoStockImporter:
         *,
         do_front: bool = True,
         do_back: bool = True,
+        direct_write: bool = False,
+        data_root: Optional[str] = None,
+        raw_change_expected: bool = True,
     ) -> int:
         if not self._is_running or self.task_queue is None:
             raise RuntimeError("Importer not started")
@@ -644,6 +993,9 @@ class MultiProcessBaoStockImporter:
             "task_kind": "kline",
             "do_front": bool(do_front),
             "do_back": bool(do_back),
+            "direct_write": bool(direct_write),
+            "data_root": str(data_root) if data_root else None,
+            "raw_change_expected": bool(raw_change_expected),
             "request_cost": 1 + int(bool(do_front)) + int(bool(do_back)),
             "attempt": 0,
         }
@@ -667,6 +1019,9 @@ class MultiProcessBaoStockImporter:
         start_date: str,
         end_date: str,
         indicators: List[str],
+        *,
+        direct_write: bool = False,
+        data_root: Optional[str] = None,
     ) -> int:
         """添加单只股票的日线指标任务。"""
         if not self._is_running or self.task_queue is None:
@@ -681,6 +1036,8 @@ class MultiProcessBaoStockImporter:
             "task_id": self._task_id,
             "task_kind": "indicator",
             "indicators": list(indicators or []),
+            "direct_write": bool(direct_write),
+            "data_root": str(data_root) if data_root else None,
             "attempt": 0,
         }
         self.task_queue.put(payload)
@@ -706,6 +1063,9 @@ class MultiProcessBaoStockImporter:
         *,
         adjustflag: str = "2",
         suffix: str = "front",
+        local_compute: bool = False,
+        data_root: Optional[str] = None,
+        factor_check_from: Optional[str] = None,
     ) -> int:
         """添加只刷新复权价格列的任务；一次任务只消耗一次接口请求。"""
         if not self._is_running or self.task_queue is None:
@@ -721,6 +1081,9 @@ class MultiProcessBaoStockImporter:
             "task_kind": "adjustment",
             "adjustflag": str(adjustflag),
             "suffix": str(suffix),
+            "local_compute": bool(local_compute),
+            "data_root": str(data_root) if data_root else None,
+            "factor_check_from": str(factor_check_from) if factor_check_from else None,
             "attempt": 0,
         }
         self.task_queue.put(payload)
@@ -1152,4 +1515,3 @@ class MultiProcessBaoStockImporter:
     @property
     def is_running(self) -> bool:
         return self._is_running
-

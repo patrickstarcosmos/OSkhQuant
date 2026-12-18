@@ -134,13 +134,13 @@ def _default_of(filename, class_name, method_name, arg):
     return ast.literal_eval(defaults[arg])
 
 
-def test_baostock_defaults_to_one_download_process():
-    assert _default_of("duckdb_storage/viewer.py", "BaoStockImportThread", "__init__", "num_workers") == 1
+def test_baostock_defaults_to_eight_download_processes():
+    assert _default_of("duckdb_storage/viewer.py", "BaoStockImportThread", "__init__", "num_workers") == 8
     assert _default_of("duckdb_storage/baostock_import_worker.py", "MultiProcessBaoStockImporter",
-                       "__init__", "num_workers") == 1
+                       "__init__", "num_workers") == 8
     viewer = (ROOT / "duckdb_storage" / "viewer.py").read_text(encoding="utf-8")
-    assert "self.baostock_workers_spin.setValue(1)" in viewer
-    assert "self.baostock_workers_spin.setRange(1, 4)" in viewer
+    assert "self.baostock_workers_spin.setValue(_bs_default_workers)" in viewer
+    assert "self.baostock_workers_spin.setRange(1, 32)" in viewer
 
 
 def test_trigger_descriptions_wrap_when_middle_panel_is_narrow():
